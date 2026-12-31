@@ -1,0 +1,36 @@
+# Compiled binaries & build artifacts
+dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*-linux-amd64
+*-linux-arm64
+*-darwin-*
+*-windows-*
+
+# SQLite databases, WAL journals & runtime data
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+data/
+
+# Secrets, environment files & local configs
+.env
+.env.*
+!.env.example
+config.env
+local-secrets.json
+*.pem
+*.key
+
+# Logs, caches & OS/IDE artifacts
+*.log
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

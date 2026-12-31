@@ -1,0 +1,162 @@
+package server
+
+import (
+	"errors"
+	"log"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"dbemby-115/internal/media"
+	"dbemby-115/internal/trailer"
+)
+
+func (s *Server) handleTrailerResolve(w http.ResponseWriter, r *http.Request) {
+	rawCode := strings.TrimSpace(r.URL.Query().Get("code"))
+	if rawCode == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "missing code"})
+		return
+	}
+	forceRefresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+	base := s.baseURL(r)
+	res, err := s.trailer.Resolve(r.Context(), rawCode, base, forceRefresh)
+	if err != nil {
+		var noSample *trailer.NoSampleError
+		if errors.As(err, &noSample) {
+			writeJSON(w, http.StatusNotFound, map[string]any{
+				"ok":        false,
+				"noSample":  true,
+				"code":      noSample.Code,
+				"contentId": noSample.ContentID,
+				"isVr":      noSample.IsVR,
+				"error":     noSample.Error(),
+			})
+			return
+		}
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if res.CacheHit == "live" {
+		log.Printf("TRAILER %s -> %s (vr=%v, %dms)", res.Code, res.ContentID, res.IsVR, res.ElapsedMs)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"code":         res.Code,
+		"contentId":    res.ContentID,
+		"contentType":  res.ContentType,
+		"isVr":         res.IsVR,
+		"field":        res.Field,
+		"rawUrl":       res.RawURL,
+		"url":          res.URL,
+		"proxiedVideo": res.ProxiedVideo,
+		"cacheHit":     res.CacheHit,
+		"elapsedMs":    res.ElapsedMs,
+	})
+}
+
+func (s *Server) handleTrailerBatch(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Codes []string `json:"codes"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
+		return
+	}
+	limit := len(body.Codes)
+	if limit > 40 {
+		limit = 40
+	}
+	base := s.baseURL(r)
+	nowSec := time.Now().Unix()
+	normCodes := make([]string, 0, limit)
+	for _, raw := range body.Codes[:limit] {
+		if norm := media.NormalizeCode(raw); norm != "" {
+			normCodes = append(normCodes, norm)
+		}
+	}
+	found := make(map[string]any)
+	if s.store != nil && len(normCodes) > 0 {
+		// Single batched SQL query + zero second-pass Resolve DB hits.
+		items := s.store.GetTrailerItemsBatch(normCodes)
+		for norm, it := range items {
+			if it.VideoURL != "" && it.VideoURL != trailer.NoSampleSentinel && it.URLExpiresAt > nowSec+30 {
+				if res := s.trailer.BuildCachedResult(it, base); res != nil {
+					found[norm] = res
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":    true,
+		"found": found,
+	})
+}
+
+func (s *Server) handleTrailerVideoProxy(w http.ResponseWriter, r *http.Request) {
+	targetURL := strings.TrimSpace(r.URL.Query().Get("url"))
+	if targetURL == "" {
+		http.Error(w, "missing url", http.StatusBadRequest)
+		return
+	}
+	s.trailer.ProxyVideo(w, r, targetURL)
+}
+
+func (s *Server) handleTrailerTest(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ProxyURL   *string `json:"proxyUrl"`
+		ProxyToken *string `json:"proxyToken"`
+	}
+	_ = readJSONBody(r, &body)
+
+	var override *trailer.NetworkConfig
+	if body.ProxyURL != nil || body.ProxyToken != nil {
+		cur := s.trailer.NetworkConfig()
+		savedHost := ""
+		if su, err := url.Parse(strings.TrimSpace(cur.ProxyURL)); err == nil {
+			savedHost = strings.ToLower(strings.TrimSpace(su.Host))
+		}
+		if body.ProxyURL != nil {
+			newURL := strings.TrimSpace(*body.ProxyURL)
+			if newURL != "" {
+				nu, err := url.Parse(newURL)
+				if err != nil || (nu.Scheme != "http" && nu.Scheme != "https") || nu.Hostname() == "" {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "代理地址必须为有效的 http:// 或 https:// URL"})
+					return
+				}
+				// Prevent secret exfiltration: changing proxy host without supplying a new token drops the saved token.
+				if strings.ToLower(strings.TrimSpace(nu.Host)) != savedHost && (body.ProxyToken == nil || strings.TrimSpace(*body.ProxyToken) == "") {
+					cur.ProxyToken = ""
+				}
+			}
+			cur.ProxyURL = newURL
+		}
+		if body.ProxyToken != nil && strings.TrimSpace(*body.ProxyToken) != "" {
+			cur.ProxyToken = strings.TrimSpace(*body.ProxyToken)
+		}
+		override = &cur
+	}
+	res, err := s.trailer.TestConnection(r.Context(), override)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleTrailerCacheClear(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Full bool `json:"full"`
+	}
+	_ = readJSONBody(r, &body)
+	cleared, err := s.trailer.ClearCache(body.Full)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"cleared": cleared,
+		"stats":   s.trailer.Stats(),
+	})
+}

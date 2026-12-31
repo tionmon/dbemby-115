@@ -1,0 +1,107 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
+
+	"dbemby-115/internal/config"
+	"dbemby-115/internal/drive"
+	"dbemby-115/internal/media"
+	"dbemby-115/internal/push"
+	"dbemby-115/internal/server"
+)
+
+func main() {
+	log.SetFlags(log.LstdFlags)
+	cfg := config.Load()
+
+	store, err := media.OpenStore(cfg.DBPath)
+	if err != nil {
+		log.Fatalf("open media store %s: %v", cfg.DBPath, err)
+	}
+	defer func() { _ = store.Close() }()
+
+	client := drive.NewCookieClient(store, cfg.QPS, cfg.Burst)
+	if cfg.Cookie != "" && !client.IsLoggedIn() {
+		initCtx, initCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		if err := client.ImportEnvCookie(initCtx, cfg.Cookie); err != nil {
+			log.Printf("WARN DBEMBY_COOKIE import failed: %v", err)
+		} else {
+			log.Printf("Imported 115 session from DBEMBY_COOKIE environment variable")
+		}
+		initCancel()
+	}
+	resolver := media.NewResolver(store, client)
+	queue := push.NewQueue(
+		client,
+		store,
+		resolver,
+		cfg.Root,
+		cfg.MinSizeMB,
+		time.Duration(cfg.SuspendAfterSec)*time.Second,
+		time.Duration(cfg.SuspendPollSec)*time.Second,
+	)
+
+	rootCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+	queue.Start(rootCtx)
+	defer queue.Stop()
+
+	// Periodically compact the SQLite WAL file so long-running daemons keep tiny disk footprint.
+	var bgWG sync.WaitGroup
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		ticker := time.NewTicker(10 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-rootCtx.Done():
+				return
+			case <-ticker.C:
+				_ = store.CheckpointWAL()
+			}
+		}
+	}()
+	defer bgWG.Wait()
+
+	srv := server.New(cfg, client, store, resolver, queue)
+	defer srv.Close()
+	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
+	httpServer := &http.Server{
+		Addr:              addr,
+		Handler:           srv.Handler(),
+		BaseContext:       func(net.Listener) context.Context { return rootCtx },
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	st := store.Stats()
+	ts := srv.Trailer().Stats()
+	log.Printf("dbemby-115 v%s listening on http://%s (db=%s, indexed=%d videos / %d codes, trailers=%d items / %d prefixes, loggedIn=%v, qps=%.1f)",
+		server.Version, addr, cfg.DBPath, st.Count, st.Codes, ts["items"], ts["prefixes"], client.IsLoggedIn(), cfg.QPS)
+	log.Printf("Admin console: http://%s/admin | Userscript: http://%s/javdb-helper.user.js", addr, addr)
+
+	go func() {
+		<-rootCtx.Done()
+		log.Printf("Shutting down dbemby-115...")
+		// Wake up all active SSE streams & long-poll requests immediately so Shutdown completes in milliseconds.
+		srv.BeginShutdown()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = httpServer.Shutdown(shutdownCtx)
+	}()
+
+	if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("listen failed: %v", err)
+	}
+}
