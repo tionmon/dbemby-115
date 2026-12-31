@@ -23,6 +23,7 @@ import (
 	"dbemby-115/internal/avscan"
 	"dbemby-115/internal/config"
 	"dbemby-115/internal/drive"
+	"dbemby-115/internal/emby"
 	"dbemby-115/internal/magnet"
 	"dbemby-115/internal/media"
 	"dbemby-115/internal/metadata"
@@ -34,7 +35,7 @@ import (
 	"dbemby-115/internal/translate"
 )
 
-const Version = "1.7.0"
+const Version = "1.8.0"
 
 const metaKeyAPIToken = "api_token_v1"
 
@@ -59,6 +60,7 @@ type Server struct {
 	translator *translate.Translator
 	avscan     *avscan.Service
 	mttlite    *mttlite.Module
+	emby       *emby.Service
 	mttTempDir string
 	queue      *push.Queue
 	apiToken   string
@@ -140,6 +142,28 @@ func New(cfg config.Config, client drive.DriveClient, store *media.Store, resolv
 	avSvc := initAVScan(store)
 	mttMod, mttTmpDir := initMTTLite(cfg, store, token)
 
+	defaultStrmDir := ""
+	if strings.TrimSpace(cfg.DataDir) != "" {
+		defaultStrmDir = cfg.DataDir + "/strm"
+	} else if strings.TrimSpace(cfg.DBPath) != "" && cfg.DBPath != ":memory:" {
+		defaultStrmDir = strings.TrimRight(cfg.DBPath, "/") + ".strm"
+	}
+	port := cfg.Port
+	if port <= 0 {
+		port = 11513
+	}
+	embySvc, embyErr := emby.NewService(emby.ServiceOptions{
+		MediaStore:         store,
+		MTTLite:            mttMod,
+		Trailer:            tr,
+		DefaultStrmDir:     defaultStrmDir,
+		DefaultPlayBaseURL: fmt.Sprintf("http://127.0.0.1:%d", port),
+		APIToken:           token,
+	})
+	if embyErr != nil {
+		embySvc = nil
+	}
+
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:            cfg,
@@ -156,6 +180,7 @@ func New(cfg config.Config, client drive.DriveClient, store *media.Store, resolv
 		translator:     trans,
 		avscan:         avSvc,
 		mttlite:        mttMod,
+		emby:           embySvc,
 		mttTempDir:     mttTmpDir,
 		queue:          queue,
 		apiToken:       token,
@@ -164,6 +189,7 @@ func New(cfg config.Config, client drive.DriveClient, store *media.Store, resolv
 		shutdownCtx:    shutdownCtx,
 		shutdownCancel: shutdownCancel,
 	}
+	s.wireEmbyPushHook()
 	s.registerRoutes()
 	return s
 }
@@ -187,9 +213,15 @@ func (s *Server) AVScan() *avscan.Service { return s.avscan }
 // MTTLite returns the integrated mtt-lite MetaTube enhanced gateway module.
 func (s *Server) MTTLite() *mttlite.Module { return s.mttlite }
 
+// Emby returns the integrated Emby Server STRM & parallel pre-scrape service.
+func (s *Server) Emby() *emby.Service { return s.emby }
+
 // Close stops background server workers such as the playlog retention scheduler and metadata crawler.
 func (s *Server) Close() {
 	s.BeginShutdown()
+	if s.emby != nil {
+		s.emby.Close()
+	}
 	if s.meta != nil {
 		s.meta.Close()
 	}

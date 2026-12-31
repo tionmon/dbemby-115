@@ -65,6 +65,15 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	cur := s.settings.Get()
 	scriptVer := s.cachedUserscriptVersion()
 	allocMB, sysMB := readHeapMetrics()
+	embyEnabled := false
+	embyPublicURL := ""
+	var embyStats any
+	if s.emby != nil {
+		ec := s.emby.Config()
+		embyEnabled = ec.IsReady()
+		embyPublicURL = ec.EffectivePublicURL()
+		embyStats = s.emby.Store().Stats()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                  true,
 		"service":             "dbemby-115",
@@ -91,6 +100,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"translateStats":      s.translator.Stats(),
 		"trailerStats":        s.trailer.Stats(),
 		"playlogStats":        s.playlog.Stats(),
+		"embyEnabled":         embyEnabled,
+		"embyPublicUrl":       embyPublicURL,
+		"embyStats":           embyStats,
 		"userscriptVersion":   scriptVer,
 	})
 }
@@ -103,12 +115,17 @@ func (s *Server) handleLookup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	items := s.store.LookupByCode(code)
+	var embySt any
+	if s.emby != nil {
+		embySt = s.emby.StatusFor(code)
+	}
 	if len(items) == 0 {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":    true,
 			"found": false,
 			"code":  code,
 			"items": []any{},
+			"emby":  embySt,
 		})
 		return
 	}
@@ -133,6 +150,7 @@ func (s *Server) handleLookup(w http.ResponseWriter, r *http.Request) {
 		"shortUrl":    views[0].ShortURL,
 		"m3uUrl":      m3uURL,
 		"items":       views,
+		"emby":        embySt,
 	})
 }
 
@@ -185,9 +203,14 @@ func (s *Server) handleLookupBatch(w http.ResponseWriter, r *http.Request) {
 			"items":       views,
 		}
 	}
+	var embyHits any
+	if s.emby != nil {
+		embyHits = s.emby.StatusBatch(normCodes)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":    true,
 		"found": found,
+		"emby":  embyHits,
 	})
 }
 

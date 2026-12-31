@@ -1,0 +1,431 @@
+package emby
+
+import (
+	"context"
+	"encoding/json"
+	"encoding/xml"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"dbemby-115/internal/media"
+	"dbemby-115/internal/mttlite"
+)
+
+func TestEmbyBootstrapPrewarmAndConcurrentIngestEndToEnd(t *testing.T) {
+	tmp := t.TempDir()
+	strmDir := filepath.Join(tmp, "strm")
+
+	// 1. Open real SQLite media.Store + MTTLite with DevMockMetaTube
+	mediaStore, err := media.OpenStore(filepath.Join(tmp, "media.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer mediaStore.Close()
+
+	mttBoot := mttlite.DefaultBootstrap()
+	mttBoot.DataDir = filepath.Join(tmp, "mtt")
+	mttBoot.PublicBaseURL = "http://192.168.1.164:11513/mtt"
+	mttMod, err := mttlite.New(mttlite.Options{
+		Bootstrap:                mttBoot,
+		DevMockMetaTube:          true,
+		AllowPrivateMediaForTest: true,
+		DisableMaintenance:       true,
+	})
+	if err != nil {
+		t.Fatalf("mttlite.New: %v", err)
+	}
+	defer mttMod.Close()
+
+	// 2. High-fidelity mock Emby 4.8 server supporting Startup Wizard, Auth/Keys,
+	//    System/Configuration, MetaTube GenericUI (/UI/View + /UI/Command),
+	//    Webhooks (/Notifications/Services/Configured), VirtualFolders, and Media/Updated.
+	var (
+		mu              sync.Mutex
+		wizardDone      bool
+		adminUser       string
+		adminPass       string
+		userToken       = "emby-user-tok-123"
+		apiKey          string
+		monitorDelay    = 90
+		mtSavedServer   string
+		whSavedURL      string
+		whSavedEvents   []string
+		createdLibs     []VirtualFolderInfo
+		mediaUpdated    []string
+		moviesInEmby    []EmbyMovieItem
+	)
+
+	embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := strings.TrimPrefix(r.URL.Path, "/emby")
+		tok := r.Header.Get("X-Emby-Token")
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.Method == http.MethodGet && p == "/System/Info/Public":
+			_ = json.NewEncoder(w).Encode(ServerInfo{ServerName: "MockEmby", Version: "4.8.11.0", ID: "srv-test-01"})
+
+		case r.Method == http.MethodGet && p == "/Startup/Configuration":
+			mu.Lock()
+			done := wizardDone
+			mu.Unlock()
+			if done {
+				http.Error(w, "already initialized", http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"UICulture":"en-us"}`))
+
+		case r.Method == http.MethodPost && p == "/Startup/Configuration":
+			w.WriteHeader(http.StatusNoContent)
+
+		case r.Method == http.MethodGet && p == "/Startup/User":
+			_, _ = w.Write([]byte(`{"Name":"root"}`))
+
+		case r.Method == http.MethodPost && p == "/Startup/User":
+			var b struct {
+				Name     string `json:"Name"`
+				Password string `json:"Password"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			mu.Lock()
+			adminUser = b.Name
+			adminPass = b.Password
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+
+		case r.Method == http.MethodPost && p == "/Startup/Complete":
+			mu.Lock()
+			wizardDone = true
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+
+		case r.Method == http.MethodPost && p == "/Users/AuthenticateByName":
+			var b struct {
+				Username string `json:"Username"`
+				Pw       string `json:"Pw"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			mu.Lock()
+			ok := b.Username == adminUser && b.Pw == adminPass
+			mu.Unlock()
+			if !ok {
+				http.Error(w, "invalid credentials", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"AccessToken": userToken,
+				"User":        map[string]any{"Id": "user-1"},
+			})
+
+		case r.Method == http.MethodPost && p == "/Auth/Keys":
+			if tok != userToken {
+				http.Error(w, "unauth", http.StatusUnauthorized)
+				return
+			}
+			mu.Lock()
+			apiKey = "emby-persistent-key-abcdef123456"
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+
+		case r.Method == http.MethodGet && p == "/Auth/Keys":
+			mu.Lock()
+			k := apiKey
+			mu.Unlock()
+			items := []map[string]any{}
+			if k != "" {
+				items = append(items, map[string]any{"AppName": "dbemby-115", "AccessToken": k, "IsActive": true})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": items})
+
+		case r.Method == http.MethodGet && p == "/System/Info":
+			mu.Lock()
+			k := apiKey
+			mu.Unlock()
+			if tok != k {
+				http.Error(w, "unauth", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(ServerInfo{ServerName: "MockEmby", Version: "4.8.11.0", ID: "srv-test-01"})
+
+		case r.Method == http.MethodGet && p == "/System/Configuration":
+			mu.Lock()
+			md := monitorDelay
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"LibraryMonitorDelaySeconds": md})
+
+		case r.Method == http.MethodPost && p == "/System/Configuration":
+			var b map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			if v, ok := b["LibraryMonitorDelaySeconds"].(float64); ok {
+				mu.Lock()
+				monitorDelay = int(v)
+				mu.Unlock()
+			}
+			w.WriteHeader(http.StatusNoContent)
+
+		case r.Method == http.MethodGet && p == "/Plugins":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"Id": "01cc53ec-c415-4108-bbd4-a684a9801a32", "Name": "MetaTube", "Version": "2025.410"},
+				{"Id": "85a7b1d4-fbda-4e85-a0a2-ac303c9946a4", "Name": "Webhooks", "Version": "1.0.35"},
+			})
+
+		case r.Method == http.MethodGet && p == "/web/ConfigurationPages":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"Name": "Settings", "DisplayName": "MetaTube", "Href": "genericui?PageId=01cc53%3ASettings"},
+			})
+
+		case r.Method == http.MethodGet && p == "/UI/View":
+			if tok != userToken {
+				http.Error(w, "user token required", http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"PageId": "01cc53:Settings",
+				"EditObjectContainer": map[string]any{
+					"Object": map[string]any{"Server": "", "EnableTrailers": false},
+				},
+			})
+
+		case r.Method == http.MethodPost && p == "/UI/Command":
+			if tok != userToken {
+				http.Error(w, "user token required", http.StatusBadRequest)
+				return
+			}
+			var b struct {
+				Data string `json:"Data"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			var obj map[string]any
+			_ = json.Unmarshal([]byte(b.Data), &obj)
+			mu.Lock()
+			mtSavedServer, _ = obj["Server"].(string)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+
+		case r.Method == http.MethodGet && p == "/Notifications/Services/Configured":
+			_ = json.NewEncoder(w).Encode([]any{})
+
+		case r.Method == http.MethodGet && p == "/Notifications/Services/Defaults":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"NotifierKey": "webhooknotifications",
+				"Enabled":     true,
+				"EventIds":    []string{},
+				"Options":     map[string]any{},
+			})
+
+		case r.Method == http.MethodPost && p == "/Notifications/Services/Configured":
+			var b map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			mu.Lock()
+			if opts, ok := b["Options"].(map[string]any); ok {
+				whSavedURL, _ = opts["Url"].(string)
+			}
+			if evs, ok := b["EventIds"].([]any); ok {
+				whSavedEvents = nil
+				for _, e := range evs {
+					if s, ok := e.(string); ok {
+						whSavedEvents = append(whSavedEvents, s)
+					}
+				}
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+
+		case r.Method == http.MethodGet && p == "/Library/VirtualFolders":
+			mu.Lock()
+			cp := append([]VirtualFolderInfo(nil), createdLibs...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(cp)
+
+		case r.Method == http.MethodPost && p == "/Library/VirtualFolders":
+			mu.Lock()
+			createdLibs = append(createdLibs, VirtualFolderInfo{
+				Name:           r.URL.Query().Get("Name"),
+				ItemID:         "lib-3",
+				CollectionType: "movies",
+				Locations:      []string{"/strm"},
+				LibraryOptions: map[string]any{},
+			})
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+
+		case r.Method == http.MethodPost && p == "/Library/VirtualFolders/LibraryOptions":
+			w.WriteHeader(http.StatusNoContent)
+
+		case r.Method == http.MethodPost && p == "/Library/Media/Updated":
+			var b struct {
+				Updates []struct {
+					Path string `json:"Path"`
+				} `json:"Updates"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&b)
+			mu.Lock()
+			for _, u := range b.Updates {
+				mediaUpdated = append(mediaUpdated, u.Path)
+				if strings.HasSuffix(u.Path, ".strm") {
+					moviesInEmby = append(moviesInEmby, EmbyMovieItem{
+						ID:                "item-99",
+						ServerID:          "srv-test-01",
+						Name:              "SSIS-001 模拟入库影片",
+						Path:              u.Path,
+						LocalTrailerCount: 1,
+					})
+				}
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+
+		case r.Method == http.MethodGet && p == "/Items":
+			mu.Lock()
+			cp := append([]EmbyMovieItem(nil), moviesInEmby...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": cp, "TotalRecordCount": len(cp)})
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer embySrv.Close()
+
+	svc, err := NewService(ServiceOptions{
+		MediaStore:         mediaStore,
+		MTTLite:            mttMod,
+		DefaultStrmDir:     strmDir,
+		DefaultPlayBaseURL: "http://192.168.1.164:11513",
+		APIToken:           "db115_test_token",
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	svc.SetAllowPrivateMediaForTest(true)
+	defer svc.Close()
+
+	// 3. Zero-touch Bootstrap test
+	ctx := context.Background()
+	bootRes, updatedCfg, err := svc.BootstrapFreshEmby(ctx, BootstrapRequest{
+		ServerURL:     embySrv.URL,
+		AdminUsername: "dbemby",
+		AdminPassword: "StrongPassword123!",
+		LibraryName:   "JAV",
+		StrmLocalDir:  strmDir,
+		StrmEmbyPath:  "/strm",
+		PlayBaseURL:   "http://192.168.1.164:11513",
+	})
+	if err != nil {
+		t.Fatalf("BootstrapFreshEmby failed: %v (res=%+v)", err, bootRes)
+	}
+	if !bootRes.OK || !bootRes.MetaTubeConfigured || !bootRes.WebhookConfigured || bootRes.LibraryID != "lib-3" {
+		t.Fatalf("unexpected BootstrapResult: %+v", bootRes)
+	}
+	if !updatedCfg.IsReady() || updatedCfg.APIKey != "emby-persistent-key-abcdef123456" {
+		t.Fatalf("updated Emby config not ready: %+v", updatedCfg.PublicView())
+	}
+	mu.Lock()
+	if monitorDelay != 2 || mtSavedServer != "http://192.168.1.164:11513/mtt" || !strings.Contains(whSavedURL, "api_key=db115_test_token") || len(whSavedEvents) != 1 || whSavedEvents[0] != "library.new" {
+		mu.Unlock()
+		t.Fatalf("bootstrap side effects mismatch: delay=%d mt=%q wh=%q events=%v", monitorDelay, mtSavedServer, whSavedURL, whSavedEvents)
+	}
+	mu.Unlock()
+
+	// Verify auto-sync pushed Emby URL & API Key to mttlite
+	mtRT := mttMod.Settings()
+	if mtRT.MediaServerType != "emby" || mtRT.MediaServerURL != embySrv.URL || mtRT.MediaServerAPIKey != "emby-persistent-key-abcdef123456" {
+		t.Fatalf("expected auto-sync to mttlite settings, got type=%q url=%q", mtRT.MediaServerType, mtRT.MediaServerURL)
+	}
+
+	// 4. Detail-page Prewarm test
+	prepCalled := false
+	pwRes, err := svc.Prewarm(ctx, "SSIS-001", nil, func(_ context.Context, code string) error {
+		prepCalled = code == "SSIS-001"
+		return nil
+	})
+	if err != nil || !pwRes.OK || !prepCalled || pwRes.Title == "" || pwRes.TrailerURL == "" {
+		t.Fatalf("Prewarm unexpected: res=%+v prep=%v err=%v", pwRes, prepCalled, err)
+	}
+
+	// 5. Concurrent Library Ingest (multi-part 2P -> cd1/cd2 + movie.nfo + poster + fanart + backdrops + trailer + O(1) scan!)
+	items := []media.Item{
+		{PickCode: "pc001", Code: "SSIS-001", FileName: "SSIS-001-cd1.mp4", PartIndex: 1},
+		{PickCode: "pc002", Code: "SSIS-001", FileName: "SSIS-001-cd2.mp4", PartIndex: 2},
+	}
+	doneCh := make(chan bool, 1)
+	var lastStatus, lastItemID string
+	svc.IngestFromLibraryAsync("emby_test_1", "SSIS-001", items, nil, false, "http://192.168.1.164:11513", func(_ string, st, itemID, _, _ string) {
+		if st != "" {
+			lastStatus = st
+		}
+		if itemID != "" {
+			lastItemID = itemID
+		}
+	}, func(ok bool, errMsg string) {
+		if !ok {
+			t.Errorf("IngestFromLibraryAsync failed: %s", errMsg)
+		}
+		doneCh <- ok
+	})
+	select {
+	case ok := <-doneCh:
+		if !ok {
+			t.Fatal("ingest returned !ok")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for IngestFromLibraryAsync")
+	}
+	if lastStatus != "ready" || lastItemID != "item-99" {
+		t.Fatalf("expected status=ready itemId=item-99, got %q / %q", lastStatus, lastItemID)
+	}
+
+	// Verify generated files on disk
+	workDir := filepath.Join(strmDir, "S", "SSIS-001")
+	for _, rel := range []string{
+		"SSIS-001-cd1.strm",
+		"SSIS-001-cd2.strm",
+		"movie.nfo",
+		"poster.jpg",
+		"fanart.jpg",
+		"backdrop1.jpg",
+		filepath.Join("trailers", "trailer.strm"),
+	} {
+		raw, err := os.ReadFile(filepath.Join(workDir, rel))
+		if err != nil || len(raw) == 0 {
+			t.Fatalf("expected non-empty generated file %s, err=%v", rel, err)
+		}
+	}
+	cd1Bytes, _ := os.ReadFile(filepath.Join(workDir, "SSIS-001-cd1.strm"))
+	if strings.TrimSpace(string(cd1Bytes)) != "http://192.168.1.164:11513/p/pc001/SSIS-001-cd1.mp4" {
+		t.Fatalf("unexpected cd1.strm content: %q", string(cd1Bytes))
+	}
+	nfoBytes, _ := os.ReadFile(filepath.Join(workDir, "movie.nfo"))
+	var parsedNFO nfoMovie
+	if err := xml.Unmarshal(nfoBytes, &parsedNFO); err != nil {
+		t.Fatalf("invalid movie.nfo XML: %v\n%s", err, string(nfoBytes))
+	}
+	if parsedNFO.MetaTubeID != "FANZA:ssis00001" {
+		t.Fatalf("expected MetaTubeID FANZA:ssis00001 in movie.nfo, got %q", parsedNFO.MetaTubeID)
+	}
+
+	// Verify O(1) StatusBatch reflects ready Emby item with clickable Web URL
+	batch := svc.StatusBatch([]string{"SSIS-001", "NONEXIST-999"})
+	st := batch["SSIS-001"]
+	if !st.InEmby || st.EmbyItemID != "item-99" || !strings.Contains(st.EmbyURL, "item?id=item-99&serverId=srv-test-01") {
+		t.Fatalf("unexpected Emby StatusBatch entry: %+v", st)
+	}
+	if _, exists := batch["NONEXIST-999"]; exists {
+		t.Fatal("unexpected entry for non-existent code")
+	}
+
+	// 6. Parallel Push PreStage + FinalizeAfterPush test
+	svc.StartPreStageAsync("job_par_1", "200GANA-2348", nil, false, nil)
+	svc.FinalizeAfterPush(ctx, "job_par_1", "200GANA-2348", []media.Item{
+		{PickCode: "pcgana1", Code: "200GANA-2348", FileName: "200GANA-2348.mp4"},
+	}, "http://192.168.1.164:11513", nil)
+	singleStrm, err := os.ReadFile(filepath.Join(strmDir, "2", "200GANA-2348", "200GANA-2348.strm"))
+	if err != nil || strings.TrimSpace(string(singleStrm)) != "http://192.168.1.164:11513/p/pcgana1/200GANA-2348.mp4" {
+		t.Fatalf("FinalizeAfterPush failed to write single .strm: content=%q err=%v", string(singleStrm), err)
+	}
+}

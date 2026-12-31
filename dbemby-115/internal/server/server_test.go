@@ -346,13 +346,13 @@ func TestServer_Play302CacheAndMCPCompat(t *testing.T) {
 	var healthOut map[string]any
 	_ = json.NewDecoder(rHealth.Body).Decode(&healthOut)
 	rHealth.Body.Close()
-	if healthOut["root"] != "nsfw/dbemby" || healthOut["minSizeMb"] != float64(0) || healthOut["adminVrPlayerScheme"] != "potplayer" || healthOut["playerMultiWindow"] != false || healthOut["magnetAutoSearch"] != true || healthOut["translateMode"] != "auto" || healthOut["translateProvider"] != "openai" || healthOut["userscriptVersion"] != "1.7.0" {
-		t.Fatalf("expected updated settings & userscriptVersion=1.7.0 in /health, got %+v", healthOut)
+	if healthOut["root"] != "nsfw/dbemby" || healthOut["minSizeMb"] != float64(0) || healthOut["adminVrPlayerScheme"] != "potplayer" || healthOut["playerMultiWindow"] != false || healthOut["magnetAutoSearch"] != true || healthOut["translateMode"] != "auto" || healthOut["translateProvider"] != "openai" || healthOut["userscriptVersion"] != server.Version {
+		t.Fatalf("expected updated settings & userscriptVersion=%s in /health, got %+v", server.Version, healthOut)
 	}
 
-	// 13. Userscript hosting returns v1.7.0 with JS content-type + ETag + pre-compressed gzip
+	// 13. Userscript hosting returns current version with JS content-type + ETag + pre-compressed gzip
 	rUS, err := http.Get(ts.URL + "/javdb-helper.user.js")
-	if err != nil || rUS.StatusCode != 200 || !strings.Contains(rUS.Header.Get("Content-Type"), "javascript") || rUS.Header.Get("X-Userscript-Version") != "1.7.0" {
+	if err != nil || rUS.StatusCode != 200 || !strings.Contains(rUS.Header.Get("Content-Type"), "javascript") || rUS.Header.Get("X-Userscript-Version") != server.Version {
 		t.Fatalf("unexpected userscript response: err=%v status=%v ct=%q ver=%q", err, rUS.StatusCode, rUS.Header.Get("Content-Type"), rUS.Header.Get("X-Userscript-Version"))
 	}
 	usETag := rUS.Header.Get("ETag")

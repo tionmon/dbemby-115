@@ -272,7 +272,7 @@ func TestServer_IntegratedAVScanAndMTTLiteRoutes(t *testing.T) {
 		}
 	}
 
-	// 7. Admin UI serves both AVScan and MTT sections (renamed to MTT).
+	// 7. Admin UI serves AVScan, MTT, and Emby sections.
 	req = httptest.NewRequest(http.MethodGet, "/admin", nil)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -280,9 +280,30 @@ func TestServer_IntegratedAVScanAndMTTLiteRoutes(t *testing.T) {
 		t.Fatalf("expected 200 on /admin, got %d", rec.Code)
 	}
 	html := rec.Body.String()
-	for _, needle := range []string{`id="sec-avscan"`, `id="sec-mttlite"`, `data-nav="avscan"`, `data-nav="mttlite"`, `MTT 增强网关`, `mttCfgTitleTpl`, `mttCfgImgOverride`} {
+	for _, needle := range []string{`id="sec-avscan"`, `id="sec-mttlite"`, `id="sec-emby"`, `data-nav="avscan"`, `data-nav="mttlite"`, `data-nav="emby"`, `MTT 增强网关`, `mttCfgTitleTpl`, `mttCfgImgOverride`, `embyBootRunBtn`} {
 		if !strings.Contains(html, needle) {
 			t.Fatalf("expected /admin HTML to contain %s", needle)
 		}
+	}
+
+	// 8. Emby settings require auth; authorized GET succeeds & /health exposes embyEnabled/embyStats
+	req = httptest.NewRequest(http.MethodGet, "/api/emby/settings", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on /api/emby/settings without token, got %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/emby/settings", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"strmLocalDir"`) {
+		t.Fatalf("expected 200 on /api/emby/settings with token, got %d: %s", rec.Code, rec.Body.String())
+	}
+	hReq := httptest.NewRequest(http.MethodGet, "/health", nil)
+	hRec := httptest.NewRecorder()
+	h.ServeHTTP(hRec, hReq)
+	if hRec.Code != http.StatusOK || !strings.Contains(hRec.Body.String(), `"embyEnabled"`) {
+		t.Fatalf("expected /health to include embyEnabled, got %d: %s", hRec.Code, hRec.Body.String())
 	}
 }

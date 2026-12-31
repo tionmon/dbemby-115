@@ -1748,6 +1748,11 @@ const adminHTML = `<!doctype html>
           <span>MTT</span>
           <span id="navMttBadge" class="nav-badge" hidden>-</span>
         </button>
+        <button type="button" class="nav-btn" data-nav="emby">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"/><polygon points="10 8.5 16.5 12 10 15.5 10 8.5" fill="currentColor"/></svg>
+          <span>Emby 对接</span>
+          <span id="navEmbyBadge" class="nav-badge" hidden>0</span>
+        </button>
         <button type="button" class="nav-btn" data-nav="settings">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span>系统与账号</span>
@@ -2979,6 +2984,216 @@ const adminHTML = `<!doctype html>
             </div>
           </div>
         </section>
+
+        <!-- SECTION 8: EMBY SERVER STRM & ZERO-TOUCH BOOTSTRAP -->
+        <section id="sec-emby" class="section">
+          <div class="kpi-grid">
+            <div class="kpi">
+              <span class="kpi-label">Emby 对接状态</span>
+              <span id="embyStatState" class="kpi-val">-</span>
+              <span id="embyStatServerSub" class="kpi-foot">等待检测</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">Emby 已入库</span>
+              <span id="embyStatReady" class="kpi-val">0</span>
+              <span id="embyStatSub" class="kpi-foot">STRM 并发预刮削索引</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">本地 STRM 根目录</span>
+              <span id="embyStatDir" class="kpi-val mono" style="font-size:13px;word-break:break-all">-</span>
+              <span id="embyStatMapSub" class="kpi-foot">与 Emby 容器共享目录</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">并发预刮削策略</span>
+              <span id="embyStatMode" class="kpi-val">NFO + 图 + 预告</span>
+              <span class="kpi-foot">与 115 离线多线程并发，单目录秒扫</span>
+            </div>
+          </div>
+
+          <div class="tabs">
+            <button id="tabEmbyConfig" type="button" class="tab-btn active">连接与 STRM 设置</button>
+            <button id="tabEmbyBootstrap" type="button" class="tab-btn">一键初始化新 Emby</button>
+            <button id="tabEmbyItems" type="button" class="tab-btn">Emby 入库记录</button>
+          </div>
+
+          <div id="paneEmbyConfig" style="display:flex;flex-direction:column;gap:16px">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Emby Server 连接与 STRM 目录映射</h2>
+                  <div class="sub" style="margin-top:2px">点击 JavDB Emby 图标时并发执行 MTT 预刮削（NFO/封面/剧照/预告）与 115 离线，落地即写 STRM 并 O(1) 精准扫库</div>
+                </div>
+                <div class="row">
+                  <button id="embyTestBtn" type="button" class="btn btn-sm">测试连通与目录</button>
+                  <button id="embySyncBtn" type="button" class="btn btn-sm">同步 Emby 媒体库</button>
+                </div>
+              </div>
+              <label class="check-line">
+                <div>
+                  <div style="font-weight:500;font-size:13px;color:var(--fg-strong)">启用 Emby 极速 STRM 对接</div>
+                  <div class="sub">开启后 JavDB 详情页将自动预热预告片与 MTT 元数据，点击 Emby 图标可一键并发入库</div>
+                </div>
+                <input id="embyCfgEnabled" type="checkbox" />
+              </label>
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="embyCfgServerUrl">Emby 内网 / API 地址</label>
+                  <input id="embyCfgServerUrl" class="mono" placeholder="http://127.0.0.1:8096" />
+                </div>
+                <div class="field">
+                  <label for="embyCfgPublicUrl">浏览器跳转地址（点击「已在 Emby」打开，留空同上）</label>
+                  <input id="embyCfgPublicUrl" class="mono" placeholder="http://192.168.1.164:8096" />
+                </div>
+                <div class="field">
+                  <label for="embyCfgApiKey">Emby API Key</label>
+                  <div class="row-nowrap">
+                    <input id="embyCfgApiKey" class="mono" type="password" autocomplete="off" style="flex:1" placeholder="留空保持不变" />
+                    <label class="check-chip"><input id="embyCfgClearKey" type="checkbox" /><span>清除</span></label>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="embyCfgPlayBase">写入 .strm 的 302 播放基址（Emby 客户端可达）</label>
+                  <input id="embyCfgPlayBase" class="mono" placeholder="http://192.168.1.164:11513" />
+                </div>
+                <div class="field">
+                  <label for="embyCfgLocalDir">宿主机本地 STRM 写入目录</label>
+                  <input id="embyCfgLocalDir" class="mono" placeholder="/opt/dbemby-115/data/strm" />
+                </div>
+                <div class="field">
+                  <label for="embyCfgEmbyPath">Emby 容器内对应挂载路径</label>
+                  <input id="embyCfgEmbyPath" class="mono" placeholder="/strm" />
+                </div>
+                <div class="field">
+                  <label for="embyCfgLibName">目标电影媒体库名称</label>
+                  <input id="embyCfgLibName" placeholder="JAV" />
+                </div>
+                <div class="field">
+                  <label for="embyCfgLibId">媒体库 ItemId（可选，测试连通后可自动识别）</label>
+                  <input id="embyCfgLibId" class="mono" placeholder="留空或填 ItemId" />
+                </div>
+              </div>
+              <div class="row" style="flex-wrap:wrap;gap:10px">
+                <label class="check-chip"><input id="embyCfgWriteNfo" type="checkbox" checked /><span>并发预写 movie.nfo</span></label>
+                <label class="check-chip"><input id="embyCfgWriteArt" type="checkbox" checked /><span>并发下载封面与高清剧照</span></label>
+                <label class="check-chip"><input id="embyCfgWriteTr" type="checkbox" checked /><span>写入本地 trailers/trailer.strm</span></label>
+                <label class="check-chip"><input id="embyCfgSyncMtt" type="checkbox" checked /><span>自动同步地址/Key 到 MTT</span></label>
+                <div class="row" style="gap:6px">
+                  <span class="sub">剧照上限</span>
+                  <input id="embyCfgMaxBd" type="number" min="0" max="15" value="6" style="width:68px" />
+                </div>
+              </div>
+              <div id="embyTestOut" class="probe-out" hidden></div>
+              <div class="card-foot">
+                <button id="embySaveBtn" type="button" class="btn btn-primary">保存 Emby 设置</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="paneEmbyBootstrap" style="display:none;flex-direction:column;gap:16px">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>小白零手动 · 一键初始化全新 Emby Server</h2>
+                  <div class="sub" style="margin-top:2px">填入刚启动的空白 Emby 地址与期望账号，自动完成向导、创建管理员、提取持久 API Key、将扫库防抖调优至 2s、自动填写 MetaTube 网关地址与 Webhook、创建电影媒体库并回填全部配置</div>
+                </div>
+              </div>
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="embyBootUrl">Emby 地址（API 可达）</label>
+                  <input id="embyBootUrl" class="mono" placeholder="http://127.0.0.1:8096 或 http://192.168.1.164:18096" />
+                </div>
+                <div class="field">
+                  <label for="embyBootPubUrl">浏览器访问地址（留空同上）</label>
+                  <input id="embyBootPubUrl" class="mono" placeholder="http://192.168.1.164:8096" />
+                </div>
+                <div class="field">
+                  <label for="embyBootUser">管理员用户名</label>
+                  <input id="embyBootUser" class="mono" value="admin" placeholder="admin" />
+                </div>
+                <div class="field">
+                  <label for="embyBootPass">管理员密码</label>
+                  <input id="embyBootPass" type="password" autocomplete="new-password" placeholder="设置管理员密码" />
+                </div>
+                <div class="field">
+                  <label for="embyBootLocalDir">宿主机 STRM 共享目录</label>
+                  <input id="embyBootLocalDir" class="mono" placeholder="/opt/dbemby-115/data/strm" />
+                </div>
+                <div class="field">
+                  <label for="embyBootEmbyPath">Emby 容器内挂载路径</label>
+                  <input id="embyBootEmbyPath" class="mono" value="/strm" placeholder="/strm" />
+                </div>
+                <div class="field">
+                  <label for="embyBootLibName">新建电影媒体库名称</label>
+                  <input id="embyBootLibName" value="JAV" placeholder="JAV" />
+                </div>
+                <div class="field">
+                  <label for="embyBootPlayBase">本机 302 播放与 MTT 对外基址</label>
+                  <input id="embyBootPlayBase" class="mono" placeholder="http://192.168.1.164:11513（留空自动识别）" />
+                </div>
+              </div>
+              <div id="embyBootOut" class="probe-out" hidden></div>
+              <div class="card-foot">
+                <button id="embyBootRunBtn" type="button" class="btn btn-primary">一键初始化并自动配置 Emby</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2>Docker Compose 一键拉起 Emby + MetaTube 参考模板</h2>
+                <button id="embyCopyComposeBtn" type="button" class="btn btn-sm">复制模板</button>
+              </div>
+              <pre id="embyComposeTpl" class="mtt-pre mono">services:
+  metatube:
+    image: ghcr.io/metatube-community/metatube-server:latest
+    container_name: dbemby-metatube
+    restart: unless-stopped
+    ports: ["18080:8080"]
+    volumes: ["./data/metatube:/config"]
+    command: ["-dsn", "/config/metatube.db"]
+
+  emby:
+    image: amilys/embyserver:4.8.11.0
+    container_name: dbemby-emby
+    restart: unless-stopped
+    ports: ["8096:8096"]
+    environment: ["UID=0", "GID=0", "GIDLIST=0", "TZ=Asia/Shanghai"]
+    volumes:
+      - "./data/emby-config:/config"
+      - "/opt/dbemby-115/data/strm:/strm"</pre>
+            </div>
+          </div>
+
+          <div id="paneEmbyItems" style="display:none;flex-direction:column;gap:16px">
+            <div class="card">
+              <div class="card-head">
+                <h2>Emby STRM 入库记录</h2>
+                <div class="row" style="flex-wrap:wrap">
+                  <input id="embyQuickCode" class="mono" style="width:140px" placeholder="输入已入库番号" />
+                  <button id="embyQuickIngestBtn" type="button" class="btn btn-sm btn-primary">极速入库 Emby</button>
+                  <input id="embyItemQuery" style="width:160px" placeholder="搜索番号或标题…" />
+                  <button id="embyItemsRefreshBtn" type="button" class="btn btn-sm">刷新</button>
+                </div>
+              </div>
+              <div style="overflow-x:auto">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>番号</th>
+                      <th>状态</th>
+                      <th>标题 / 来源</th>
+                      <th>STRM 文件</th>
+                      <th>耗时</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="embyItemsTbody">
+                    <tr><td colspan="6" class="sub" style="text-align:center;padding:18px">暂无 Emby 入库记录</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
       </main>
     </div>
   </div>
@@ -3044,6 +3259,7 @@ const adminHTML = `<!doctype html>
       trailers: "预告片库",
       avscan: "以图搜番",
       mttlite: "MTT 增强网关",
+      emby: "Emby 对接",
       settings: "系统与账号",
     };
     let currentSection = "overview";
@@ -3214,6 +3430,7 @@ const adminHTML = `<!doctype html>
       if (name === "library") loadItems();
       if (name === "avscan") { if (avHotDirty) requestAvHotBarRender(); loadAvscanStats(); loadAvscanHistory(); loadAvscanSettings(); }
       if (name === "mttlite") { loadMttHealth(false); loadMttSettings(); loadMttLogs(); }
+      if (name === "emby") { loadEmbySettings(); loadEmbyItems(); }
       if (name === "settings" || name === "trailers") { loadSettings(); if (name === "settings") loadActors(); }
     }
 
@@ -3254,6 +3471,11 @@ const adminHTML = `<!doctype html>
         $("navGalleryBadge").textContent = h.codes ?? 0;
         $("navLibBadge").textContent = h.count ?? 0;
         if (h.playlogStats && $("navPlaylogBadge")) $("navPlaylogBadge").textContent = h.playlogStats.total ?? 0;
+        if (h.embyStats && $("navEmbyBadge")) {
+          const eb = $("navEmbyBadge");
+          eb.textContent = String(h.embyStats.ready ?? 0);
+          eb.hidden = !h.embyEnabled && !(h.embyStats.total > 0);
+        }
         const tWarm = h.trailerStats ? (h.trailerStats.warmUrls || 0) : 0;
         $("stCache").textContent = (h.cacheSize ?? 0) + " / " + tWarm;
         $("memPill").textContent = h.allocMB + " / " + h.sysMB + " MB";
@@ -6965,6 +7187,274 @@ const adminHTML = `<!doctype html>
         setTimeout(() => URL.revokeObjectURL(a.href), 3000);
         toast("已导出脱敏日志");
       } catch (e) { toast("导出失败：" + e.message); }
+    };
+
+    // ==================== EMBY SERVER INTEGRATION UI ====================
+    function setEmbyTab(which) {
+      ["Config", "Bootstrap", "Items"].forEach((k) => {
+        $("tabEmby" + k).classList.toggle("active", k === which);
+        $("paneEmby" + k).style.display = k === which ? "flex" : "none";
+      });
+      if (which === "Config") loadEmbySettings();
+      if (which === "Items") loadEmbyItems();
+    }
+    $("tabEmbyConfig").onclick = () => setEmbyTab("Config");
+    $("tabEmbyBootstrap").onclick = () => setEmbyTab("Bootstrap");
+    $("tabEmbyItems").onclick = () => setEmbyTab("Items");
+
+    function updateEmbyKpis(s, st) {
+      if (s) {
+        $("embyStatState").textContent = s.configured ? "已就绪" : (s.enabled ? "待补全" : "未启用");
+        $("embyStatServerSub").textContent = s.serverUrl ? ((s.serverName ? (s.serverName + " · ") : "") + s.serverUrl) : "请配置或一键初始化 Emby";
+        $("embyStatDir").textContent = s.strmLocalDir || "-";
+        $("embyStatMapSub").textContent = "容器路径：" + (s.strmEmbyPath || "/strm");
+        const parts = [];
+        if (s.writeNfo) parts.push("NFO");
+        if (s.writeArtwork) parts.push("图");
+        if (s.writeTrailer) parts.push("预告");
+        $("embyStatMode").textContent = parts.length ? parts.join(" + ") : "仅 STRM";
+      }
+      if (st) {
+        $("embyStatReady").textContent = String(st.ready ?? 0);
+        $("embyStatSub").textContent = "共 " + (st.total ?? 0) + " 条（处理中 " + (st.pending ?? 0) + " · 异常 " + (st.errors ?? 0) + "）";
+        const badge = $("navEmbyBadge");
+        if (badge) {
+          badge.textContent = String(st.ready ?? 0);
+          badge.hidden = !(s && s.configured) && !(st.total > 0);
+        }
+      }
+    }
+
+    async function loadEmbySettings() {
+      try {
+        const res = await api("/api/emby/settings");
+        const s = res.settings || {};
+        $("embyCfgEnabled").checked = !!s.enabled;
+        $("embyCfgServerUrl").value = s.serverUrl || "";
+        $("embyCfgPublicUrl").value = s.publicUrl || "";
+        $("embyCfgApiKey").value = "";
+        $("embyCfgApiKey").placeholder = s.apiKeySet ? ("已保存 " + (s.apiKeyMasked || "") + "（留空保持不变）") : "填写 Emby API Key";
+        $("embyCfgClearKey").checked = false;
+        $("embyCfgPlayBase").value = s.playBaseUrl || location.origin;
+        $("embyCfgLocalDir").value = s.strmLocalDir || "";
+        $("embyCfgEmbyPath").value = s.strmEmbyPath || "/strm";
+        $("embyCfgLibName").value = s.libraryName || "JAV";
+        $("embyCfgLibId").value = s.libraryId || "";
+        $("embyCfgWriteNfo").checked = s.writeNfo !== false;
+        $("embyCfgWriteArt").checked = s.writeArtwork !== false;
+        $("embyCfgWriteTr").checked = s.writeTrailer !== false;
+        $("embyCfgSyncMtt").checked = s.autoSyncMtt !== false;
+        $("embyCfgMaxBd").value = s.maxBackdrops ?? 6;
+        if (!$("embyBootLocalDir").value && s.strmLocalDir) $("embyBootLocalDir").value = s.strmLocalDir;
+        if (!$("embyBootPlayBase").value) $("embyBootPlayBase").value = s.playBaseUrl || location.origin;
+        updateEmbyKpis(s, res.stats);
+      } catch (_) {}
+    }
+
+    $("embySaveBtn").onclick = async () => {
+      try {
+        const patch = {
+          enabled: $("embyCfgEnabled").checked,
+          serverUrl: $("embyCfgServerUrl").value.trim(),
+          publicUrl: $("embyCfgPublicUrl").value.trim(),
+          clearApiKey: $("embyCfgClearKey").checked,
+          playBaseUrl: $("embyCfgPlayBase").value.trim(),
+          strmLocalDir: $("embyCfgLocalDir").value.trim(),
+          strmEmbyPath: $("embyCfgEmbyPath").value.trim(),
+          libraryName: $("embyCfgLibName").value.trim(),
+          libraryId: $("embyCfgLibId").value.trim(),
+          writeNfo: $("embyCfgWriteNfo").checked,
+          writeArtwork: $("embyCfgWriteArt").checked,
+          writeTrailer: $("embyCfgWriteTr").checked,
+          autoSyncMtt: $("embyCfgSyncMtt").checked,
+          maxBackdrops: parseNumOr($("embyCfgMaxBd").value, 6),
+        };
+        if (!$("embyCfgClearKey").checked && $("embyCfgApiKey").value.trim()) {
+          patch.apiKey = $("embyCfgApiKey").value.trim();
+        }
+        const res = await api("/api/emby/settings", { method: "PUT", body: JSON.stringify(patch) });
+        updateEmbyKpis(res.settings, res.stats);
+        toast("Emby 设置已保存");
+        loadEmbySettings();
+      } catch (e) { toast("保存失败：" + e.message); }
+    };
+
+    $("embyTestBtn").onclick = async () => {
+      const out = $("embyTestOut");
+      out.hidden = false;
+      out.textContent = "正在检测 Emby 连通性与本地 STRM 目录权限…";
+      try {
+        const body = {
+          serverUrl: $("embyCfgServerUrl").value.trim(),
+          strmLocalDir: $("embyCfgLocalDir").value.trim(),
+        };
+        if ($("embyCfgApiKey").value.trim()) body.apiKey = $("embyCfgApiKey").value.trim();
+        const r = await api("/api/emby/test", { method: "POST", body: JSON.stringify(body) });
+        const info = r.info || {};
+        const libs = Array.isArray(r.libraries) ? r.libraries : [];
+        if (!$("embyCfgLibId").value.trim() && libs.length) {
+          const wantName = ($("embyCfgLibName").value || "JAV").trim().toLowerCase();
+          const hit = libs.find((l) => String(l.Name || "").toLowerCase() === wantName) || libs[0];
+          if (hit && hit.ItemId) $("embyCfgLibId").value = hit.ItemId;
+        }
+        out.textContent = "连通成功：" + (info.ServerName || "Emby") + " v" + (info.Version || "-") +
+          " · 媒体库 " + libs.map((l) => l.Name + "(#" + l.ItemId + ")").join(", ") +
+          " · 本地 STRM 目录 " + (r.strmDirWritable ? "可写 ✓" : ("不可写: " + (r.strmDirError || "权限不足")));
+      } catch (e) {
+        out.textContent = "检测失败：" + e.message;
+      }
+    };
+
+    $("embySyncBtn").onclick = async () => {
+      toast("正在同步 Emby 媒体库索引…");
+      try {
+        const r = await api("/api/emby/sync", { method: "POST" });
+        const sr = r.result || {};
+        updateEmbyKpis(null, r.stats);
+        toast("Emby 同步完成：扫描 " + (sr.scanned || 0) + " 部，匹配番号 " + (sr.matched || 0) + " 部（" + (sr.elapsedMs || 0) + "ms）");
+        loadEmbyItems();
+      } catch (e) { toast("同步失败：" + e.message); }
+    };
+
+    $("embyBootRunBtn").onclick = async () => {
+      const url = $("embyBootUrl").value.trim();
+      const pass = $("embyBootPass").value;
+      if (!url || !pass) {
+        toast("请填写 Emby 地址和管理员密码");
+        return;
+      }
+      const btn = $("embyBootRunBtn");
+      const out = $("embyBootOut");
+      btn.disabled = true;
+      btn.textContent = "正在自动初始化 Emby…";
+      out.hidden = false;
+      out.textContent = "正在执行向导初始化、建号、提取 API Key、优化扫库延迟、配置 MetaTube/Webhook 与媒体库…";
+      try {
+        const payload = {
+          serverUrl: url,
+          publicUrl: $("embyBootPubUrl").value.trim() || url,
+          adminUsername: $("embyBootUser").value.trim() || "admin",
+          adminPassword: pass,
+          libraryName: $("embyBootLibName").value.trim() || "JAV",
+          strmLocalDir: $("embyBootLocalDir").value.trim(),
+          strmEmbyPath: $("embyBootEmbyPath").value.trim() || "/strm",
+          playBaseUrl: $("embyBootPlayBase").value.trim() || location.origin,
+          monitorDelaySec: 2,
+        };
+        const r = await api("/api/emby/bootstrap", { method: "POST", body: JSON.stringify(payload) });
+        const steps = (r.result && r.result.steps) || [];
+        out.textContent = steps.map((st) => (st.ok ? "✓ " : "⚠ ") + st.step + "：" + st.detail).join("\n");
+        updateEmbyKpis(r.settings, r.stats);
+        loadEmbySettings();
+        toast("Emby 一键初始化并自动对接完成！");
+      } catch (e) {
+        out.textContent = "初始化失败：" + e.message;
+        toast("初始化失败：" + e.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "一键初始化并自动配置 Emby";
+      }
+    };
+
+    $("embyCopyComposeBtn").onclick = () => copyText($("embyComposeTpl").textContent, "已复制 Docker Compose 模板");
+
+    async function loadEmbyItems() {
+      try {
+        const q = encodeURIComponent(($("embyItemQuery").value || "").trim());
+        const r = await api("/api/emby/items?limit=150&q=" + q);
+        updateEmbyKpis(null, r.stats);
+        const tbody = $("embyItemsTbody");
+        tbody.textContent = "";
+        const items = Array.isArray(r.items) ? r.items : [];
+        if (!items.length) {
+          const tr = document.createElement("tr");
+          const td = document.createElement("td");
+          td.colSpan = 6;
+          td.className = "sub";
+          td.style.textAlign = "center";
+          td.style.padding = "18px";
+          td.textContent = "暂无 Emby 入库记录";
+          tr.append(td);
+          tbody.append(tr);
+          return;
+        }
+        items.forEach((it) => {
+          const tr = document.createElement("tr");
+          const tdCode = document.createElement("td");
+          tdCode.className = "mono";
+          const stStrong = document.createElement("strong");
+          stStrong.textContent = it.code;
+          tdCode.append(stStrong);
+
+          const tdSt = document.createElement("td");
+          const pill = document.createElement("span");
+          if (it.status === "ready") setPill(pill, "ok", "已入库" + (it.embyItemId ? (" #" + it.embyItemId) : ""));
+          else if (it.status === "error") setPill(pill, "err", "异常");
+          else setPill(pill, "warn", it.status || "处理中");
+          if (it.errorMessage) pill.title = it.errorMessage;
+          tdSt.append(pill);
+
+          const tdTitle = document.createElement("td");
+          tdTitle.textContent = (it.title || "-") + (it.scrapedSource ? (" [" + it.scrapedSource + "]") : "");
+
+          const tdFiles = document.createElement("td");
+          tdFiles.className = "mono";
+          tdFiles.textContent = Array.isArray(it.strmFiles) && it.strmFiles.length ? it.strmFiles.join(", ") : (it.strmDir || "-");
+
+          const tdMs = document.createElement("td");
+          tdMs.className = "mono";
+          tdMs.textContent = it.lastElapsedMs ? ((it.lastElapsedMs / 1000).toFixed(2) + "s") : "-";
+
+          const tdAct = document.createElement("td");
+          tdAct.className = "row";
+          if (it.embyUrl) {
+            const openA = document.createElement("a");
+            openA.className = "btn btn-sm btn-primary";
+            openA.href = it.embyUrl;
+            openA.target = "_blank";
+            openA.rel = "noopener";
+            openA.textContent = "打开 Emby";
+            tdAct.append(openA);
+          }
+          const reBtn = document.createElement("button");
+          reBtn.type = "button";
+          reBtn.className = "btn btn-sm";
+          reBtn.textContent = "重刮";
+          reBtn.onclick = async () => {
+            try {
+              await api("/api/emby/ingest", { method: "POST", body: JSON.stringify({ code: it.code, forceRescrape: true }) });
+              toast("已触发 " + it.code + " 重新刮削与 Emby 扫库");
+              setTimeout(loadEmbyItems, 2500);
+            } catch (e) { toast("重刮失败：" + e.message); }
+          };
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "btn btn-sm btn-danger";
+          delBtn.textContent = "移除";
+          delBtn.onclick = async () => {
+            try {
+              await api("/api/emby/items/" + encodeURIComponent(it.code), { method: "DELETE" });
+              toast("已移除记录 " + it.code);
+              loadEmbyItems();
+            } catch (e) { toast("移除失败：" + e.message); }
+          };
+          tdAct.append(reBtn, delBtn);
+          tr.append(tdCode, tdSt, tdTitle, tdFiles, tdMs, tdAct);
+          tbody.append(tr);
+        });
+      } catch (_) {}
+    }
+    $("embyItemsRefreshBtn").onclick = () => loadEmbyItems();
+    $("embyItemQuery").addEventListener("keydown", (e) => { if (e.key === "Enter") loadEmbyItems(); });
+    $("embyQuickIngestBtn").onclick = async () => {
+      const code = ($("embyQuickCode").value || "").trim();
+      if (!code) { toast("请输入已入库 115 的番号"); return; }
+      try {
+        const r = await api("/api/emby/ingest", { method: "POST", body: JSON.stringify({ code }) });
+        toast("已触发 " + r.code + " 并发入库 Emby（模式：" + r.mode + "）");
+        $("embyQuickCode").value = "";
+        setTimeout(loadEmbyItems, 2500);
+      } catch (e) { toast("触发失败：" + e.message); }
     };
 
     window.addEventListener("beforeunload", () => {

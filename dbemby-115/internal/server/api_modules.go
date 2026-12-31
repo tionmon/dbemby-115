@@ -15,6 +15,7 @@ import (
 
 	"dbemby-115/internal/avscan"
 	"dbemby-115/internal/config"
+	"dbemby-115/internal/emby"
 	"dbemby-115/internal/media"
 	"dbemby-115/internal/mttlite"
 )
@@ -226,6 +227,7 @@ func (s *Server) registerModuleRoutes() {
 		s.mux.Handle("GET /mtt", gw)
 		s.mux.Handle("HEAD /mtt", gw)
 	}
+	s.registerEmbyRoutes()
 	s.mux.HandleFunc("POST /api/work/status/batch", s.requireAuth(s.handleWorkStatusBatch))
 	s.mux.HandleFunc("GET /api/work/preview", s.requireAuth(s.handleWorkPreview))
 }
@@ -239,11 +241,12 @@ type workPlaylogBrief struct {
 }
 
 type workStatusEntry struct {
-	Code       string           `json:"code"`
-	InLibrary  bool             `json:"inLibrary"`
-	IsVR       bool             `json:"isVr,omitempty"`
-	PlayRecord *playRecordView  `json:"playRecord,omitempty"`
-	Playlog    workPlaylogBrief `json:"playlog"`
+	Code       string               `json:"code"`
+	InLibrary  bool                 `json:"inLibrary"`
+	IsVR       bool                 `json:"isVr,omitempty"`
+	PlayRecord *playRecordView      `json:"playRecord,omitempty"`
+	Playlog    workPlaylogBrief     `json:"playlog"`
+	Emby       *emby.ItemStatusView `json:"emby,omitempty"`
 }
 
 type workPreviewMeta struct {
@@ -296,6 +299,12 @@ func (s *Server) buildWorkStatus(base, normCode string, items []media.Item) work
 				PositionSec: rec.PositionSec,
 				DurationSec: rec.DurationSec,
 			}
+		}
+	}
+	if s.emby != nil {
+		st := s.emby.StatusFor(normCode)
+		if st.InEmby || st.Status != "" {
+			entry.Emby = &st
 		}
 	}
 	return entry

@@ -52,6 +52,11 @@ type Job struct {
 	Checkpoint    *Checkpoint        `json:"checkpoint,omitempty"`
 	SuspendedTask *drive.OfflineTask `json:"suspendedTask,omitempty"`
 	MissingPolls  int                `json:"missingPolls,omitempty"`
+	EmbySync      bool               `json:"embySync,omitempty"`
+	EmbyOnly      bool               `json:"embyOnly,omitempty"`
+	EmbyStatus    string             `json:"embyStatus,omitempty"` // scraping | scraped | writing_strm | scanning | ready | error
+	EmbyItemID    string             `json:"embyItemId,omitempty"`
+	EmbyURL       string             `json:"embyUrl,omitempty"`
 
 	preResolved *drive.OfflineTask `json:"-"`
 }
@@ -84,6 +89,7 @@ type Queue struct {
 	wakeupCh    chan struct{}
 	subMu       sync.RWMutex
 	subscribers map[chan Event]struct{}
+	onPlayReady func(job *Job, items []media.Item)
 
 	stopOnce sync.Once
 	cancel   context.CancelFunc
@@ -265,10 +271,19 @@ func (q *Queue) restoreFromDB() {
 		}
 		// Any job that was running when the server stopped resumes cleanly from its checkpoint!
 		if job.Status == "running" {
-			job.Status = "queued"
-			job.Logs = append(job.Logs, "服务重启，已自动从断点恢复排队…")
-			job.LatestLine = "服务重启，已自动从断点恢复排队…"
-			q.persistJobLocked(&job)
+			if job.EmbyOnly {
+				job.Status = "error"
+				job.EmbyStatus = "error"
+				job.ErrorMessage = "服务重启，Emby 同步任务已中断，请重新触发"
+				job.Logs = append(job.Logs, "服务重启，Emby 同步任务已中断")
+				job.LatestLine = "服务重启，Emby 同步任务已中断"
+				q.persistJobLocked(&job)
+			} else {
+				job.Status = "queued"
+				job.Logs = append(job.Logs, "服务重启，已自动从断点恢复排队…")
+				job.LatestLine = "服务重启，已自动从断点恢复排队…"
+				q.persistJobLocked(&job)
+			}
 		}
 		q.jobs = append(q.jobs, &job)
 	}
@@ -436,8 +451,24 @@ func (q *Queue) ListJobs() []*Job {
 	return q.snapshotJobsLocked()
 }
 
+// SetOnPlayReady registers a hook called once 115 files are renamed & indexed in SQLite.
+func (q *Queue) SetOnPlayReady(fn func(job *Job, items []media.Item)) {
+	q.mu.Lock()
+	q.onPlayReady = fn
+	q.mu.Unlock()
+}
+
 // Enqueue adds a new push job (deduplicating active codes and enforcing single-active autoPlay).
 func (q *Queue) Enqueue(rawCode, magnet, root string, minSizeMB int64, autoPlay bool) (*Job, bool, error) {
+	return q.enqueueInternal(rawCode, magnet, root, minSizeMB, autoPlay, false)
+}
+
+// EnqueueEmby adds a push job with parallel Emby STRM sync enabled (upgrading an existing active job if present).
+func (q *Queue) EnqueueEmby(rawCode, magnet, root string, minSizeMB int64, autoPlay bool) (*Job, bool, error) {
+	return q.enqueueInternal(rawCode, magnet, root, minSizeMB, autoPlay, true)
+}
+
+func (q *Queue) enqueueInternal(rawCode, magnet, root string, minSizeMB int64, autoPlay bool, embySync bool) (*Job, bool, error) {
 	code := media.NormalizeCode(rawCode)
 	if code == "" {
 		return nil, false, fmt.Errorf("无效番号: %q", rawCode)
@@ -457,8 +488,23 @@ func (q *Queue) Enqueue(rawCode, magnet, root string, minSizeMB int64, autoPlay 
 	canon := media.CanonicalCodeKey(code)
 	for _, existing := range q.jobs {
 		if (existing.Status == "queued" || existing.Status == "running" || existing.Status == "suspended") && media.CanonicalCodeKey(existing.Code) == canon {
+			changed := false
+			if embySync && !existing.EmbySync {
+				existing.EmbySync = true
+				if existing.EmbyStatus == "" {
+					existing.EmbyStatus = "scraping"
+				}
+				existing.Logs = append(existing.Logs, "已关联并发 Emby 预刮削与 STRM 自动入库…")
+				existing.LatestLine = "已关联并发 Emby 预刮削与 STRM 自动入库…"
+				q.persistJobLocked(existing)
+				q.bumpRevLocked()
+				changed = true
+			}
 			snap := cloneJob(existing)
 			q.mu.Unlock()
+			if changed {
+				q.broadcast(Event{Type: "job_update", Job: snap})
+			}
 			return snap, true, nil
 		}
 	}
@@ -473,6 +519,12 @@ func (q *Queue) Enqueue(rawCode, magnet, root string, minSizeMB int64, autoPlay 
 	effAuto := autoPlay && !otherAuto
 
 	now := time.Now().UnixMilli()
+	initLine := "已进入 LE 服务端推送队列…"
+	embyStatus := ""
+	if embySync {
+		initLine = "已开启多线程并发：115 离线 + Emby 预刮削同步启动…"
+		embyStatus = "scraping"
+	}
 	job := &Job{
 		ID:           "job_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
 		Code:         code,
@@ -480,10 +532,12 @@ func (q *Queue) Enqueue(rawCode, magnet, root string, minSizeMB int64, autoPlay 
 		Root:         strings.Trim(root, "/"),
 		MinSizeBytes: minSizeMB * 1024 * 1024,
 		AutoPlay:     effAuto,
+		EmbySync:     embySync,
+		EmbyStatus:   embyStatus,
 		Status:       "queued",
 		Progress:     8,
-		Logs:         []string{"已进入 LE 服务端推送队列…"},
-		LatestLine:   "已进入 LE 服务端推送队列…",
+		Logs:         []string{initLine},
+		LatestLine:   initLine,
 		CreatedAt:    now,
 	}
 	q.jobs = append(q.jobs, job)
@@ -495,6 +549,149 @@ func (q *Queue) Enqueue(rawCode, magnet, root string, minSizeMB int64, autoPlay 
 	q.broadcast(Event{Type: "job_update", Job: snap})
 	q.signalWakeup()
 	return snap, false, nil
+}
+
+// CreateEmbyOnlyJob tracks a fast Emby STRM + MTT scrape task for works already indexed in 115
+// so live progress appears in both the JavDB floating tray and /admin queue without touching 115.
+func (q *Queue) CreateEmbyOnlyJob(rawCode string, items []media.Item) (*Job, error) {
+	code := media.NormalizeCode(rawCode)
+	if code == "" {
+		return nil, fmt.Errorf("无效番号: %q", rawCode)
+	}
+	now := time.Now().UnixMilli()
+	q.mu.Lock()
+	canon := media.CanonicalCodeKey(code)
+	for _, existing := range q.jobs {
+		if existing.EmbyOnly && existing.Status == "running" && media.CanonicalCodeKey(existing.Code) == canon {
+			snap := cloneJob(existing)
+			q.mu.Unlock()
+			return snap, nil
+		}
+	}
+	job := &Job{
+		ID:         "emby_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
+		Code:       code,
+		Root:       q.defaultRoot,
+		EmbySync:   true,
+		EmbyOnly:   true,
+		EmbyStatus: "scraping",
+		Status:     "running",
+		Progress:   20,
+		Logs:       []string{"已在 115 库，并发生成 Emby STRM 与 MTT 预刮削…"},
+		LatestLine: "已在 115 库，并发生成 Emby STRM 与 MTT 预刮削…",
+		PlayItems:  append([]media.Item(nil), items...),
+		CreatedAt:  now,
+		StartedAt:  now,
+	}
+	q.jobs = append(q.jobs, job)
+	q.persistJobLocked(job)
+	q.bumpRevLocked()
+	snap := cloneJob(job)
+	q.mu.Unlock()
+	q.broadcast(Event{Type: "job_update", Job: snap})
+	return snap, nil
+}
+
+// UpdateJobEmby updates Emby sync progress, ItemId, Web URL, and appends a log line onto a tracked job.
+func (q *Queue) UpdateJobEmby(jobID, embyStatus, embyItemID, embyURL, logLine string) {
+	if strings.TrimSpace(jobID) == "" {
+		return
+	}
+	q.mu.Lock()
+	var target *Job
+	for _, j := range q.jobs {
+		if j.ID == jobID {
+			target = j
+			break
+		}
+	}
+	if target == nil {
+		q.mu.Unlock()
+		return
+	}
+	if embyStatus != "" {
+		target.EmbyStatus = embyStatus
+	}
+	if embyItemID != "" {
+		target.EmbyItemID = embyItemID
+	}
+	if embyURL != "" {
+		target.EmbyURL = embyURL
+	}
+	if clean := strings.TrimSpace(logLine); clean != "" {
+		target.Logs = append(target.Logs, clean)
+		if len(target.Logs) > 80 {
+			target.Logs = target.Logs[len(target.Logs)-80:]
+		}
+		target.LatestLine = clean
+	}
+	if target.EmbyOnly {
+		switch embyStatus {
+		case "scraping":
+			target.Progress = maxInt(target.Progress, 35)
+		case "scraped", "writing_strm":
+			target.Progress = maxInt(target.Progress, 65)
+		case "scanning":
+			target.Progress = maxInt(target.Progress, 85)
+		case "ready":
+			target.Progress = 100
+		}
+	}
+	q.persistJobLocked(target)
+	q.bumpRevLocked()
+	snap := cloneJob(target)
+	q.mu.Unlock()
+	q.broadcast(Event{Type: "job_update", Job: snap})
+}
+
+// FinishEmbyOnlyJob finalizes an Emby-only job cleanly into done or error state.
+func (q *Queue) FinishEmbyOnlyJob(jobID string, ok bool, errMsg string) {
+	if strings.TrimSpace(jobID) == "" {
+		return
+	}
+	q.mu.Lock()
+	var target *Job
+	for _, j := range q.jobs {
+		if j.ID == jobID && j.EmbyOnly {
+			target = j
+			break
+		}
+	}
+	if target == nil {
+		q.mu.Unlock()
+		return
+	}
+	now := time.Now().UnixMilli()
+	target.FinishedAt = now
+	if target.StartedAt > 0 {
+		target.ElapsedSec = fmt.Sprintf("%.1f", float64(now-target.StartedAt)/1000.0)
+	}
+	if ok {
+		target.Status = "done"
+		target.Progress = 100
+		target.ErrorMessage = ""
+	} else {
+		target.Status = "error"
+		target.EmbyStatus = "error"
+		target.ErrorMessage = strings.TrimSpace(errMsg)
+		if target.ErrorMessage != "" {
+			line := "错误：" + target.ErrorMessage
+			target.Logs = append(target.Logs, line)
+			target.LatestLine = line
+		}
+	}
+	q.persistJobLocked(target)
+	prunedIDs := q.pruneOldDoneLocked()
+	q.bumpRevLocked()
+	snap := cloneJob(target)
+	q.mu.Unlock()
+	for _, pid := range prunedIDs {
+		if q.store != nil {
+			_ = q.store.DeletePushJob(pid)
+		}
+		q.broadcast(Event{Type: "job_deleted", ID: pid})
+	}
+	q.broadcast(Event{Type: "job_update", Job: snap})
 }
 
 // DeleteJob removes a non-running job from memory and SQLite (and cancels lingering cloud offline task if suspended).
@@ -716,7 +913,7 @@ func (q *Queue) pickNextQueued() *Job {
 	var chosen *Job
 	var snap *Job
 	for _, j := range q.jobs {
-		if j.Status == "queued" {
+		if j.Status == "queued" && !j.EmbyOnly {
 			j.Status = "running"
 			if j.StartedAt == 0 {
 				j.StartedAt = time.Now().UnixMilli()
@@ -806,6 +1003,21 @@ func (q *Queue) executeJob(ctx context.Context, job *Job) {
 		preparedCID, preparedPre = q.consumePreparedFolder(jobRoot, jobCode)
 	}
 
+	var embyHookFired sync.Once
+	firePlayReadyHook := func(snap *Job, items []media.Item) {
+		if snap == nil || len(items) == 0 {
+			return
+		}
+		q.mu.RLock()
+		hook := q.onPlayReady
+		q.mu.RUnlock()
+		if hook != nil {
+			embyHookFired.Do(func() {
+				go hook(snap, append([]media.Item(nil), items...))
+			})
+		}
+	}
+
 	q.mu.RLock()
 	req := PushRequest{
 		Code:                job.Code,
@@ -843,6 +1055,7 @@ func (q *Queue) executeJob(ctx context.Context, job *Job) {
 					log.Printf("PUSH %s | PLAY_READY (%dms, prewarm=true, prepared=%v)", job.Code, time.Since(execStart).Milliseconds(), preparedCID != "")
 					q.appendLog(job, fmt.Sprintf("已写入播放索引并预热 302（%s）", saved[0].PickCode))
 					q.broadcast(Event{Type: "play_ready", Job: snap})
+					firePlayReadyHook(snap, saved)
 				}
 			}
 		},
@@ -934,6 +1147,9 @@ func (q *Queue) executeJob(ctx context.Context, job *Job) {
 		q.broadcast(Event{Type: "job_deleted", ID: pid})
 	}
 	q.broadcast(Event{Type: "job_update", Job: snap})
+	if len(res.PlayItems) > 0 {
+		firePlayReadyHook(snap, res.PlayItems)
+	}
 }
 
 func (q *Queue) suspendedPollLoop(ctx context.Context) {

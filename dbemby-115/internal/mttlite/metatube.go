@@ -1307,6 +1307,55 @@ func (c *MetaTubeClient) ProxyHandler(stripPrefix string) http.HandlerFunc {
 	}
 }
 
+// FetchImageBytes fetches a validated raster image (primary/backdrop/thumb) from upstream MetaTube,
+// utilizing the bounded disk image cache and rejecting non-image/SVG payloads.
+func (c *MetaTubeClient) FetchImageBytes(ctx context.Context, kind, provider, id string, query url.Values) ([]byte, string, error) {
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	switch kind {
+	case "primary", "backdrop", "thumb":
+	default:
+		return nil, "", fmt.Errorf("invalid image kind: %q", kind)
+	}
+	provider = strings.TrimSpace(provider)
+	id = strings.TrimSpace(id)
+	if provider == "" || id == "" {
+		return nil, "", fmt.Errorf("provider and id are required")
+	}
+	pathAndQuery := fmt.Sprintf("/v1/images/%s/%s/%s", kind, url.PathEscape(provider), url.PathEscape(id))
+	if len(query) > 0 {
+		pathAndQuery += "?" + query.Encode()
+	}
+	if c.resilience != nil {
+		if raw, ok := c.resilience.GetImageDisk(pathAndQuery); ok && len(raw) > 0 {
+			return raw, detectImageContentType(raw), nil
+		}
+	}
+	resp, cancel, err := c.doRequest(ctx, "images", http.MethodGet, pathAndQuery, 20*time.Second)
+	if err != nil {
+		return nil, "", err
+	}
+	defer cancel()
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("metatube image HTTP %d", resp.StatusCode)
+	}
+	const maxBytes = 12 * 1024 * 1024
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if len(raw) == 0 || len(raw) > maxBytes {
+		return nil, "", fmt.Errorf("metatube image size invalid: %d", len(raw))
+	}
+	if _, err := InspectImage(raw, 1, 1); err != nil {
+		return nil, "", err
+	}
+	if c.resilience != nil {
+		c.resilience.SetImageDisk(pathAndQuery, raw)
+	}
+	return raw, detectImageContentType(raw), nil
+}
+
 func stripThinkingTags(s string) string {
 	for {
 		lower := strings.ToLower(s)

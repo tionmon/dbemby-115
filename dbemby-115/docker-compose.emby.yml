@@ -1,0 +1,44 @@
+# 一键部署 dbemby-115 + Emby Server + MetaTube Server（共享 /strm 极速直连架构）
+# 使用方式：
+#   1. docker compose -f docker-compose.emby.yml up -d
+#   2. 打开 http://<你的NAS_IP>:11513/admin ->「Emby 对接」-> 点击「一键初始化新 Emby」
+#      自动完成 Emby 管理员创建、API Key 提取、2s 极速扫库优化、MetaTube 插件指向 /mtt、Webhook 注册与 JAV 媒体库创建！
+
+services:
+  metatube:
+    image: ghcr.io/metatube-community/metatube-server:latest
+    container_name: dbemby-metatube
+    restart: unless-stopped
+    ports:
+      - "18080:8080"
+    volumes:
+      - ./data/metatube:/config
+    command: ["-dsn", "/config/metatube.db"]
+
+  emby:
+    image: amilys/embyserver:4.8.11.0
+    container_name: dbemby-emby
+    restart: unless-stopped
+    ports:
+      - "8096:8096"
+    environment:
+      - UID=0
+      - GID=0
+      - GIDLIST=0
+      - TZ=Asia/Shanghai
+    volumes:
+      - ./data/emby-config:/config
+      - ./data/strm:/strm
+
+  # 如需容器化运行 dbemby-115，可取消下方注释（默认推荐宿主机原生二进制运行，内存更低）
+  # dbemby-115:
+  #   build: .
+  #   container_name: dbemby-115
+  #   restart: unless-stopped
+  #   network_mode: host
+  #   environment:
+  #     - DBEMBY_PORT=11513
+  #     - DBEMBY_DATA_DIR=/data
+  #     - MTT_SERVER_URL=http://127.0.0.1:18080
+  #   volumes:
+  #     - ./data:/data
