@@ -19,11 +19,13 @@ import (
 	"time"
 
 	"dbemby-115/internal/actor"
+	"dbemby-115/internal/avscan"
 	"dbemby-115/internal/config"
 	"dbemby-115/internal/drive"
 	"dbemby-115/internal/magnet"
 	"dbemby-115/internal/media"
 	"dbemby-115/internal/metadata"
+	"dbemby-115/internal/mttlite"
 	"dbemby-115/internal/playlog"
 	"dbemby-115/internal/push"
 	"dbemby-115/internal/subtitle"
@@ -54,6 +56,8 @@ type Server struct {
 	meta       *metadata.Service
 	playlog    *playlog.Service
 	translator *translate.Translator
+	avscan     *avscan.Service
+	mttlite    *mttlite.Module
 	queue      *push.Queue
 	apiToken   string
 	mux        *http.ServeMux
@@ -131,6 +135,9 @@ func New(cfg config.Config, client drive.DriveClient, store *media.Store, resolv
 		})
 	})
 
+	avSvc := initAVScan(store)
+	mttMod := initMTTLite(cfg, store, token)
+
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:            cfg,
@@ -145,6 +152,8 @@ func New(cfg config.Config, client drive.DriveClient, store *media.Store, resolv
 		meta:           metaSvc,
 		playlog:        playlogSvc,
 		translator:     trans,
+		avscan:         avSvc,
+		mttlite:        mttMod,
 		queue:          queue,
 		apiToken:       token,
 		mux:            http.NewServeMux(),
@@ -169,6 +178,12 @@ func (s *Server) Settings() *config.SettingsManager { return s.settings }
 // Trailer returns the server-side 3-stage FANZA trailer resolver.
 func (s *Server) Trailer() *trailer.Resolver { return s.trailer }
 
+// AVScan returns the integrated avscan.cc image search service.
+func (s *Server) AVScan() *avscan.Service { return s.avscan }
+
+// MTTLite returns the integrated mtt-lite MetaTube enhanced gateway module.
+func (s *Server) MTTLite() *mttlite.Module { return s.mttlite }
+
 // Close stops background server workers such as the playlog retention scheduler and metadata crawler.
 func (s *Server) Close() {
 	s.BeginShutdown()
@@ -177,6 +192,12 @@ func (s *Server) Close() {
 	}
 	if s.playlog != nil {
 		s.playlog.Close()
+	}
+	if s.avscan != nil {
+		s.avscan.Close()
+	}
+	if s.mttlite != nil {
+		_ = s.mttlite.Close()
 	}
 }
 
@@ -287,6 +308,9 @@ func (s *Server) registerRoutes() {
 	// Drop-in MCP Streamable HTTP compatibility endpoint for javdb-helper v0.8.0!
 	s.mux.HandleFunc("POST /mcp-server", s.requireAuth(s.handleMCP))
 	s.mux.HandleFunc("GET /mcp-server", s.requireAuth(s.handleMCPGet))
+
+	// Integrated AVScan & MTT-Lite modules
+	s.registerModuleRoutes()
 }
 
 func isPrivateOrLoopbackHost(host string) bool {
@@ -400,6 +424,9 @@ func shouldSkipDynamicGzip(r *http.Request) bool {
 	p := r.URL.Path
 	// Skip binary streams, SSE event streams, and assets that already serve pre-compressed gzip + ETag.
 	if strings.HasPrefix(p, "/p/") ||
+		strings.HasPrefix(p, "/mtt/") ||
+		p == "/mtt" ||
+		strings.HasPrefix(p, "/api/avscan/thumb") ||
 		strings.HasPrefix(p, "/api/trailer/video") ||
 		p == "/api/jobs/stream" ||
 		p == "/api/playlog/stream" ||
@@ -420,7 +447,7 @@ func (s *Server) Handler() http.Handler {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Add("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, HEAD, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Token, Mcp-Session-Id, Accept")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Token, X-API-Key, Mcp-Session-Id, Accept")
 				w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id, X-302-Cache, X-302-Mode")
 			} else {
 				if r.Method == http.MethodOptions {

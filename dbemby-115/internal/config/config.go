@@ -22,6 +22,7 @@ type Config struct {
 	SuspendAfterSec int
 	SuspendPollSec  int
 	AllowOpenAdmin  bool
+	MTTListen       string
 }
 
 // Load reads configuration from environment variables with sensible defaults.
@@ -47,6 +48,7 @@ func Load() Config {
 		SuspendAfterSec: envInt("DBEMBY_SUSPEND_AFTER_SEC", 15),
 		SuspendPollSec:  envInt("DBEMBY_SUSPEND_POLL_SEC", 20),
 		AllowOpenAdmin:  envBool("DBEMBY_ALLOW_OPEN_ADMIN", false),
+		MTTListen:       strings.TrimSpace(os.Getenv("MTT_LISTEN")),
 	}
 }
 

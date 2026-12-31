@@ -81,7 +81,6 @@ func main() {
 		Handler:           srv.Handler(),
 		BaseContext:       func(net.Listener) context.Context { return rootCtx },
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
 
@@ -89,9 +88,21 @@ func main() {
 	ts := srv.Trailer().Stats()
 	log.Printf("dbemby-115 v%s listening on http://%s (db=%s, indexed=%d videos / %d codes, trailers=%d items / %d prefixes, loggedIn=%v, qps=%.1f)",
 		server.Version, addr, cfg.DBPath, st.Count, st.Codes, ts["items"], ts["prefixes"], client.IsLoggedIn(), cfg.QPS)
-	log.Printf("Admin console: http://%s/admin | Userscript: http://%s/javdb-helper.user.js", addr, addr)
+	log.Printf("Admin console: http://%s/admin | Userscript: http://%s/javdb-helper.user.js | MTT subpath: http://%s/mtt | AVScan API: http://%s/api/avscan/stats", addr, addr, addr, addr)
 
+	var gwDone <-chan struct{}
+	if cfg.MTTListen != "" && srv.MTTLite() != nil {
+		gwSrv, doneCh, err := srv.MTTLite().StartGatewayServerWithWait(rootCtx, cfg.MTTListen)
+		if err != nil {
+			log.Fatalf("start mtt gateway on %s failed: %v", cfg.MTTListen, err)
+		}
+		gwDone = doneCh
+		log.Printf("MTT dedicated gateway listening on http://%s", gwSrv.Addr)
+	}
+
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-rootCtx.Done()
 		log.Printf("Shutting down dbemby-115...")
 		// Wake up all active SSE streams & long-poll requests immediately so Shutdown completes in milliseconds.
@@ -99,9 +110,17 @@ func main() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = httpServer.Shutdown(shutdownCtx)
+		if gwDone != nil {
+			select {
+			case <-gwDone:
+			case <-time.After(11 * time.Second):
+			}
+		}
 	}()
 
 	if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("listen failed: %v", err)
 	}
+	// Ensure HTTP servers have finished draining active handlers before deferred store/srv closes run.
+	<-shutdownDone
 }

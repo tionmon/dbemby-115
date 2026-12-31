@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net/http"
@@ -12,6 +13,16 @@ import (
 	"dbemby-115/internal/trailer"
 )
 
+func isDirectPlayableTrailerHost(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return host == "dmm.co.jp" || strings.HasSuffix(host, ".dmm.co.jp") ||
+		host == "dmm.com" || strings.HasSuffix(host, ".dmm.com")
+}
+
 func (s *Server) handleTrailerResolve(w http.ResponseWriter, r *http.Request) {
 	rawCode := strings.TrimSpace(r.URL.Query().Get("code"))
 	if rawCode == "" {
@@ -20,8 +31,51 @@ func (s *Server) handleTrailerResolve(w http.ResponseWriter, r *http.Request) {
 	}
 	forceRefresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
 	base := s.baseURL(r)
+	started := time.Now()
 	res, err := s.trailer.Resolve(r.Context(), rawCode, base, forceRefresh)
 	if err != nil {
+		// DMM-first fallback: if DMM failed or returned noSample, try MTT's multi-provider MP4 resolver
+		// (fast-skipped in 0ms when MetaTube reachability circuit breaker is open).
+		// Returns upstream https:// MP4 as rawUrl so userscript on https://javdb.com works with zero HTTPS setup.
+		if s.mttlite != nil && s.mttlite.Trailers() != nil && (s.mttlite.MetaTube() == nil || !s.mttlite.MetaTube().IsCircuitOpen()) {
+			norm := media.NormalizeCode(rawCode)
+			if norm != "" {
+				mttCtx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+				cand, mErr := s.mttlite.Trailers().ResolveBestMP4WithOptions(mttCtx, norm, forceRefresh)
+				cancel()
+				if mErr == nil && cand != nil && strings.TrimSpace(cand.URL) != "" {
+					rawURL := strings.TrimSpace(cand.URL)
+					playURL := rawURL
+					proxied := false
+					requiresReferer := strings.TrimSpace(cand.Referer) != "" && !isDirectPlayableTrailerHost(rawURL)
+					needProxy := s.trailer.NetworkConfig().ProxyVideo ||
+						!strings.HasPrefix(strings.ToLower(rawURL), "https://") ||
+						requiresReferer
+					if needProxy {
+						playURL = s.mttlite.Trailers().BuildDynamicSTRMURL(base+"/mtt", norm, cand.Provider, cand.ID) + "&mode=proxy"
+						proxied = true
+					}
+					elapsed := time.Since(started).Milliseconds()
+					log.Printf("TRAILER-MTT-FALLBACK %s -> %s:%s (%s, %dms)", norm, cand.Provider, cand.ID, cand.Quality, elapsed)
+					writeJSON(w, http.StatusOK, map[string]any{
+						"ok":           true,
+						"code":         norm,
+						"contentId":    cand.ID,
+						"contentType":  "mtt:" + cand.Provider,
+						"isVr":         media.DetectIsVR(norm, ""),
+						"field":        cand.Quality,
+						"rawUrl":       rawURL,
+						"url":          playURL,
+						"proxiedVideo": proxied,
+						"needsReferer": requiresReferer,
+						"cacheHit":     "mtt-fallback",
+						"elapsedMs":    elapsed,
+					})
+					return
+				}
+			}
+		}
+
 		var noSample *trailer.NoSampleError
 		if errors.As(err, &noSample) {
 			writeJSON(w, http.StatusNotFound, map[string]any{
