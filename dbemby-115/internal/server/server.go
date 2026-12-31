@@ -468,6 +468,7 @@ func shouldSkipDynamicGzip(r *http.Request) bool {
 	// Skip binary streams, SSE event streams, and assets that already serve pre-compressed gzip + ETag.
 	if strings.HasPrefix(p, "/p/") ||
 		strings.HasPrefix(p, "/mtt/") ||
+		strings.HasPrefix(p, "/v1/") ||
 		p == "/mtt" ||
 		strings.HasPrefix(p, "/api/avscan/thumb") ||
 		strings.HasPrefix(p, "/api/trailer/video") ||

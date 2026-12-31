@@ -226,6 +226,10 @@ func (s *Server) registerModuleRoutes() {
 		s.mux.Handle("POST /mtt/", gw)
 		s.mux.Handle("GET /mtt", gw)
 		s.mux.Handle("HEAD /mtt", gw)
+		// Emby/Jellyfin MetaTube plugin builds paths via C# new Uri(server, "/v1/..."),
+		// which strips any "/mtt" subpath; exposing /v1/* directly fixes plugin compatibility cleanly.
+		s.mux.Handle("GET /v1/", s.mttlite.GatewayHandler())
+		s.mux.Handle("HEAD /v1/", s.mttlite.GatewayHandler())
 	}
 	s.registerEmbyRoutes()
 	s.mux.HandleFunc("POST /api/work/status/batch", s.requireAuth(s.handleWorkStatusBatch))

@@ -59,6 +59,7 @@ func TestEmbyBootstrapPrewarmAndConcurrentIngestEndToEnd(t *testing.T) {
 		createdLibs     []VirtualFolderInfo
 		mediaUpdated    []string
 		moviesInEmby    []EmbyMovieItem
+		probedIDs       []string
 	)
 
 	embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -268,13 +269,28 @@ func TestEmbyBootstrapPrewarmAndConcurrentIngestEndToEnd(t *testing.T) {
 			for _, u := range b.Updates {
 				mediaUpdated = append(mediaUpdated, u.Path)
 				if strings.HasSuffix(u.Path, ".strm") {
-					moviesInEmby = append(moviesInEmby, EmbyMovieItem{
-						ID:                "item-99",
-						ServerID:          "srv-test-01",
-						Name:              "SSIS-001 模拟入库影片",
-						Path:              u.Path,
-						LocalTrailerCount: 1,
-					})
+					dir := u.Path[:strings.LastIndex(u.Path, "/")]
+					exists := false
+					for _, m := range moviesInEmby {
+						if strings.HasPrefix(m.Path, dir+"/") {
+							exists = true
+							break
+						}
+					}
+					if !exists {
+						id := "item-99"
+						if !strings.Contains(u.Path, "SSIS-001") {
+							id = "item-101"
+						}
+						moviesInEmby = append(moviesInEmby, EmbyMovieItem{
+							ID:                id,
+							ServerID:          "srv-test-01",
+							Name:              "純粋な日本語タイトル",
+							SortName:          "SSIS-001",
+							Path:              u.Path,
+							LocalTrailerCount: 1,
+						})
+					}
 				}
 			}
 			mu.Unlock()
@@ -285,6 +301,50 @@ func TestEmbyBootstrapPrewarmAndConcurrentIngestEndToEnd(t *testing.T) {
 			cp := append([]EmbyMovieItem(nil), moviesInEmby...)
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"Items": cp, "TotalRecordCount": len(cp)})
+
+		case r.Method == http.MethodGet && p == "/Users":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"Id": "user-1", "Name": "dbemby", "Policy": map[string]any{"IsAdministrator": true}},
+			})
+
+		case r.Method == http.MethodPost && strings.HasPrefix(p, "/Items/") && strings.HasSuffix(p, "/PlaybackInfo"):
+			itemID := strings.TrimSuffix(strings.TrimPrefix(p, "/Items/"), "/PlaybackInfo")
+			mu.Lock()
+			probedIDs = append(probedIDs, itemID)
+			for i := range moviesInEmby {
+				if moviesInEmby[i].ID == itemID {
+					moviesInEmby[i].RunTimeTicks = 72200960000
+					moviesInEmby[i].MediaStreams = []EmbyMediaStream{
+						{Type: "Video", Codec: "h264", Width: 1920, Height: 1080},
+						{Type: "Audio", Codec: "aac"},
+					}
+				}
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MediaSources": []map[string]any{
+					{
+						"Container":    "mp4",
+						"Bitrate":      3957894,
+						"Size":         3834000000,
+						"RunTimeTicks": 72200960000,
+						"MediaStreams": []EmbyMediaStream{
+							{Type: "Video", Codec: "h264", Width: 1920, Height: 1080},
+							{Type: "Audio", Codec: "aac"},
+						},
+					},
+				},
+			})
+
+		case r.Method == http.MethodGet && strings.HasPrefix(p, "/Videos/") && strings.HasSuffix(p, "/AdditionalParts"):
+			itemID := strings.TrimSuffix(strings.TrimPrefix(p, "/Videos/"), "/AdditionalParts")
+			if itemID == "item-99" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"Items": []map[string]any{{"Id": "item-99-cd2"}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": []any{}})
 
 		default:
 			http.NotFound(w, r)
@@ -417,6 +477,44 @@ func TestEmbyBootstrapPrewarmAndConcurrentIngestEndToEnd(t *testing.T) {
 	}
 	if _, exists := batch["NONEXIST-999"]; exists {
 		t.Fatal("unexpected entry for non-existent code")
+	}
+
+	// Wait briefly for background ProbeMediaInfo to persist MediaStreams for both cd1 & cd2
+	deadline := time.Now().Add(4 * time.Second)
+	var rec ItemRecord
+	for time.Now().Before(deadline) {
+		rec, _ = svc.Store().Get("SSIS-001")
+		if rec.MediaInfo != "" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if rec.MediaInfo != "1080p H264/AAC · 2:00:20" {
+		t.Fatalf("expected auto-probed MediaInfo '1080p H264/AAC · 2:00:20', got %q", rec.MediaInfo)
+	}
+	mu.Lock()
+	gotProbed := append([]string(nil), probedIDs...)
+	mu.Unlock()
+	if len(gotProbed) < 2 || gotProbed[0] != "item-99" || gotProbed[1] != "item-99-cd2" {
+		t.Fatalf("expected PlaybackInfo probed for both primary and AdditionalPart, got %v", gotProbed)
+	}
+
+	// Verify ExtractMissingMediaInfo skips already-probed items and probes missing ones cleanly
+	mu.Lock()
+	moviesInEmby = append(moviesInEmby, EmbyMovieItem{
+		ID:       "item-100",
+		ServerID: "srv-test-01",
+		Name:     "ABP-001 Missing MediaInfo",
+		Path:     "/strm/A/ABP-001/ABP-001.strm",
+	})
+	mu.Unlock()
+	probedCnt, skippedCnt, failedCnt, _, err := svc.ExtractMissingMediaInfo(ctx, 10)
+	if err != nil || probedCnt != 1 || skippedCnt != 1 || failedCnt != 0 {
+		t.Fatalf("ExtractMissingMediaInfo mismatch: probed=%d skipped=%d failed=%d err=%v", probedCnt, skippedCnt, failedCnt, err)
+	}
+	abpRec, ok := svc.Store().Get("ABP-001")
+	if !ok || abpRec.MediaInfo != "1080p H264/AAC · 2:00:20" {
+		t.Fatalf("expected ABP-001 MediaInfo saved in store, got ok=%v rec=%+v", ok, abpRec)
 	}
 
 	// 6. Parallel Push PreStage + FinalizeAfterPush test

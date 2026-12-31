@@ -32,9 +32,10 @@ type Config struct {
 	PlayBaseURL  string `json:"playBaseUrl"`  // Base URL written inside .strm (e.g. http://192.168.1.164:11513)
 	WriteNFO     bool   `json:"writeNfo"`
 	WriteArtwork bool   `json:"writeArtwork"`
-	WriteTrailer bool   `json:"writeTrailer"`
-	MaxBackdrops int    `json:"maxBackdrops"`
-	AutoSyncMTT  bool   `json:"autoSyncMtt"`
+	WriteTrailer     bool   `json:"writeTrailer"`
+	ExtractMediaInfo bool   `json:"extractMediaInfo"`
+	MaxBackdrops     int    `json:"maxBackdrops"`
+	AutoSyncMTT      bool   `json:"autoSyncMtt"`
 }
 
 // ConfigPatch supports partial updates without accidentally wiping APIKey.
@@ -53,9 +54,10 @@ type ConfigPatch struct {
 	PlayBaseURL  *string `json:"playBaseUrl"`
 	WriteNFO     *bool   `json:"writeNfo"`
 	WriteArtwork *bool   `json:"writeArtwork"`
-	WriteTrailer *bool   `json:"writeTrailer"`
-	MaxBackdrops *int    `json:"maxBackdrops"`
-	AutoSyncMTT  *bool   `json:"autoSyncMtt"`
+	WriteTrailer     *bool   `json:"writeTrailer"`
+	ExtractMediaInfo *bool   `json:"extractMediaInfo"`
+	MaxBackdrops     *int    `json:"maxBackdrops"`
+	AutoSyncMTT      *bool   `json:"autoSyncMtt"`
 }
 
 // PublicView masks APIKey while exposing connection readiness for /admin and userscript.
@@ -75,9 +77,10 @@ type PublicView struct {
 	PlayBaseURL  string `json:"playBaseUrl"`
 	WriteNFO     bool   `json:"writeNfo"`
 	WriteArtwork bool   `json:"writeArtwork"`
-	WriteTrailer bool   `json:"writeTrailer"`
-	MaxBackdrops int    `json:"maxBackdrops"`
-	AutoSyncMTT  bool   `json:"autoSyncMtt"`
+	WriteTrailer     bool   `json:"writeTrailer"`
+	ExtractMediaInfo bool   `json:"extractMediaInfo"`
+	MaxBackdrops     int    `json:"maxBackdrops"`
+	AutoSyncMTT      bool   `json:"autoSyncMtt"`
 }
 
 // DefaultConfig returns sensible defaults for Emby STRM integration.
@@ -91,11 +94,12 @@ func DefaultConfig(defaultStrmDir string) Config {
 		LibraryName:  "JAV",
 		StrmLocalDir: dir,
 		StrmEmbyPath: "/strm",
-		WriteNFO:     true,
-		WriteArtwork: true,
-		WriteTrailer: true,
-		MaxBackdrops: 6,
-		AutoSyncMTT:  true,
+		WriteNFO:         true,
+		WriteArtwork:     true,
+		WriteTrailer:     true,
+		ExtractMediaInfo: true,
+		MaxBackdrops:     6,
+		AutoSyncMTT:      true,
 	}
 }
 
@@ -196,11 +200,12 @@ func (c Config) PublicView() PublicView {
 		StrmLocalDir: c.StrmLocalDir,
 		StrmEmbyPath: c.StrmEmbyPath,
 		PlayBaseURL:  c.PlayBaseURL,
-		WriteNFO:     c.WriteNFO,
-		WriteArtwork: c.WriteArtwork,
-		WriteTrailer: c.WriteTrailer,
-		MaxBackdrops: c.MaxBackdrops,
-		AutoSyncMTT:  c.AutoSyncMTT,
+		WriteNFO:         c.WriteNFO,
+		WriteArtwork:     c.WriteArtwork,
+		WriteTrailer:     c.WriteTrailer,
+		ExtractMediaInfo: c.ExtractMediaInfo,
+		MaxBackdrops:     c.MaxBackdrops,
+		AutoSyncMTT:      c.AutoSyncMTT,
 	}
 }
 
@@ -332,6 +337,9 @@ func (m *ConfigManager) Update(patch ConfigPatch) (Config, error) {
 	}
 	if patch.WriteTrailer != nil {
 		next.WriteTrailer = *patch.WriteTrailer
+	}
+	if patch.ExtractMediaInfo != nil {
+		next.ExtractMediaInfo = *patch.ExtractMediaInfo
 	}
 	if patch.MaxBackdrops != nil {
 		next.MaxBackdrops = *patch.MaxBackdrops

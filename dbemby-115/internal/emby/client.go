@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -31,17 +32,93 @@ type VirtualFolderInfo struct {
 	LibraryOptions map[string]any `json:"LibraryOptions,omitempty"`
 }
 
+// EmbyMediaStream describes one video/audio/subtitle stream reported by Emby.
+type EmbyMediaStream struct {
+	Type         string `json:"Type"`
+	Codec        string `json:"Codec"`
+	Width        int    `json:"Width"`
+	Height       int    `json:"Height"`
+	BitRate      int64  `json:"BitRate"`
+	DisplayTitle string `json:"DisplayTitle"`
+}
+
+// MediaInfoSummary summarizes Emby MediaInfo persisted via PlaybackInfo probe.
+type MediaInfoSummary struct {
+	ItemID      string `json:"itemId"`
+	Container   string `json:"container,omitempty"`
+	VideoCodec  string `json:"videoCodec,omitempty"`
+	AudioCodec  string `json:"audioCodec,omitempty"`
+	Width       int    `json:"width,omitempty"`
+	Height      int    `json:"height,omitempty"`
+	Bitrate     int64  `json:"bitrate,omitempty"`
+	Size        int64  `json:"size,omitempty"`
+	DurationSec int64  `json:"durationSec,omitempty"`
+	StreamCount int    `json:"streamCount"`
+	PartsProbed int    `json:"partsProbed"`
+	ElapsedMs   int64  `json:"elapsedMs"`
+}
+
+// Label formats a compact human-readable badge such as "1080p H264/AAC · 2:00:20".
+func (s *MediaInfoSummary) Label() string {
+	if s == nil || s.StreamCount == 0 {
+		return ""
+	}
+	var head []string
+	switch {
+	case s.Height >= 2160 || s.Width >= 3840:
+		head = append(head, "4K")
+	case s.Height >= 1440 || s.Width >= 2560:
+		head = append(head, "1440p")
+	case s.Height >= 1000 || s.Width >= 1800:
+		head = append(head, "1080p")
+	case s.Height >= 700 || s.Width >= 1200:
+		head = append(head, "720p")
+	case s.Height > 0:
+		head = append(head, fmt.Sprintf("%dp", s.Height))
+	}
+	vc := strings.ToUpper(strings.TrimSpace(s.VideoCodec))
+	ac := strings.ToUpper(strings.TrimSpace(s.AudioCodec))
+	if vc != "" && ac != "" {
+		head = append(head, vc+"/"+ac)
+	} else if vc != "" {
+		head = append(head, vc)
+	} else if ac != "" {
+		head = append(head, ac)
+	} else if c := strings.ToUpper(strings.TrimSpace(s.Container)); c != "" {
+		head = append(head, c)
+	}
+	out := strings.Join(head, " ")
+	if s.DurationSec > 0 {
+		h := s.DurationSec / 3600
+		m := (s.DurationSec % 3600) / 60
+		sec := s.DurationSec % 60
+		dur := fmt.Sprintf("%d:%02d", m, sec)
+		if h > 0 {
+			dur = fmt.Sprintf("%d:%02d:%02d", h, m, sec)
+		}
+		if out != "" {
+			out += " · " + dur
+		} else {
+			out = dur
+		}
+	}
+	return out
+}
+
 // EmbyMovieItem represents an Emby Movie returned by /Items.
 type EmbyMovieItem struct {
 	ID                string            `json:"Id"`
 	ServerID          string            `json:"ServerId"`
 	Name              string            `json:"Name"`
+	SortName          string            `json:"SortName"`
 	Path              string            `json:"Path"`
 	ProviderIds       map[string]string `json:"ProviderIds"`
 	ImageTags         map[string]string `json:"ImageTags"`
 	BackdropImageTags []string          `json:"BackdropImageTags"`
 	LocalTrailerCount int               `json:"LocalTrailerCount"`
 	PartCount         int               `json:"PartCount"`
+	RunTimeTicks      int64             `json:"RunTimeTicks"`
+	MediaStreams      []EmbyMediaStream `json:"MediaStreams"`
 }
 
 // BootstrapRequest configures automated zero-touch Emby initialization.
@@ -86,14 +163,17 @@ type BootstrapResult struct {
 
 // Client talks to Emby Server REST APIs.
 type Client struct {
-	hc *http.Client
+	hc          *http.Client
+	userMu      sync.RWMutex
+	adminUserID map[string]string
 }
 
 func NewClient() *Client {
 	return &Client{
 		hc: &http.Client{
-			Timeout: 25 * time.Second,
+			Timeout: 30 * time.Second,
 		},
+		adminUserID: make(map[string]string),
 	}
 }
 
@@ -231,8 +311,10 @@ func (c *Client) NotifyPathUpdated(ctx context.Context, serverURL, apiKey string
 		updates = append(updates, updateItem{Path: p, UpdateType: "Created"})
 	}
 	for _, p := range embyPaths {
-		add(path.Dir(p))
 		add(p)
+		if strings.HasSuffix(strings.ToLower(p), ".strm") {
+			add(path.Dir(p))
+		}
 	}
 	_, _, err := c.doJSON(ctx, http.MethodPost, embyEndpoint(serverURL, "/Library/Media/Updated"), apiKey, map[string]any{
 		"Updates": updates,
@@ -240,44 +322,94 @@ func (c *Client) NotifyPathUpdated(ctx context.Context, serverURL, apiKey string
 	return err
 }
 
-// RefreshLibrary triggers a targeted refresh on a single library ItemId (or global refresh if empty).
-func (c *Client) RefreshLibrary(ctx context.Context, serverURL, apiKey, libraryID string) error {
-	ep := "/Library/Refresh"
-	if strings.TrimSpace(libraryID) != "" {
-		ep = fmt.Sprintf("/Items/%s/Refresh?Recursive=true&ImageRefreshMode=Default&MetadataRefreshMode=Default&ReplaceAllImages=false&ReplaceAllMetadata=false", url.PathEscape(strings.TrimSpace(libraryID)))
-	}
-	_, _, err := c.doJSON(ctx, http.MethodPost, embyEndpoint(serverURL, ep), apiKey, nil, nil)
+// RefreshLibrary triggers a non-destructive new-file scan via POST /Library/Refresh.
+// NOTE: We intentionally avoid POST /Items/{LibraryId}/Refresh?Recursive=true because on Emby 4.8
+// recursive metadata refresh resets MediaStreams on existing .strm items across the whole library.
+func (c *Client) RefreshLibrary(ctx context.Context, serverURL, apiKey, _ string) error {
+	_, _, err := c.doJSON(ctx, http.MethodPost, embyEndpoint(serverURL, "/Library/Refresh"), apiKey, nil, nil)
 	return err
 }
 
-// FindMovieByCode searches Emby for a Movie matching code or folder path.
-func (c *Client) FindMovieByCode(ctx context.Context, serverURL, apiKey, code, embyFolderPath string) (*EmbyMovieItem, error) {
-	q := url.Values{}
-	q.Set("Recursive", "true")
-	q.Set("IncludeItemTypes", "Movie")
-	q.Set("SearchTerm", code)
-	q.Set("Fields", "ProviderIds,Path,ImageTags,BackdropImageTags,LocalTrailerCount,PartCount")
-	q.Set("Limit", "20")
-	var payload struct {
-		Items []EmbyMovieItem `json:"Items"`
-	}
-	_, _, err := c.doJSON(ctx, http.MethodGet, embyEndpoint(serverURL, "/Items?"+q.Encode()), apiKey, nil, &payload)
-	if err != nil {
-		return nil, err
-	}
+// FindMovieByCode locates a Movie in Emby by folder/file path or code without relying solely on
+// SearchTerm (Emby SearchTerm only matches Name/OriginalTitle and misses pure Japanese/Chinese NFO titles).
+func (c *Client) FindMovieByCode(ctx context.Context, serverURL, apiKey, code, embyFolderPath string, embyFilePaths ...string) (*EmbyMovieItem, error) {
+	const itemFields = "ProviderIds,Path,SortName,ImageTags,BackdropImageTags,LocalTrailerCount,PartCount,MediaStreams,RunTimeTicks"
 	wantDir := strings.ToLower(strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(embyFolderPath), `\`, "/"), "/"))
 	wantCode := strings.ToUpper(strings.TrimSpace(code))
-	for i := range payload.Items {
-		it := &payload.Items[i]
-		pLow := strings.ToLower(strings.ReplaceAll(it.Path, `\`, "/"))
-		if wantDir != "" && strings.HasPrefix(pLow, wantDir+"/") {
-			return it, nil
+
+	matchMovie := func(items []EmbyMovieItem) *EmbyMovieItem {
+		for i := range items {
+			it := &items[i]
+			pLow := strings.ToLower(strings.ReplaceAll(it.Path, `\`, "/"))
+			if wantDir != "" && strings.HasPrefix(pLow, wantDir+"/") {
+				return it
+			}
+		}
+		if wantCode != "" {
+			for i := range items {
+				it := &items[i]
+				if strings.Contains(strings.ToUpper(it.Path), wantCode) ||
+					strings.Contains(strings.ToUpper(it.Name), wantCode) ||
+					strings.Contains(strings.ToUpper(it.SortName), wantCode) {
+					return it
+				}
+			}
+		}
+		return nil
+	}
+
+	queryItems := func(q url.Values) ([]EmbyMovieItem, error) {
+		q.Set("Recursive", "true")
+		q.Set("IncludeItemTypes", "Movie")
+		q.Set("Fields", itemFields)
+		var payload struct {
+			Items []EmbyMovieItem `json:"Items"`
+		}
+		_, _, err := c.doJSON(ctx, http.MethodGet, embyEndpoint(serverURL, "/Items?"+q.Encode()), apiKey, nil, &payload)
+		return payload.Items, err
+	}
+
+	// 1. O(1) recent-items lookup (~3ms): newly ingested movies are always at the top of DateCreated DESC
+	//    regardless of Japanese/Chinese NFO title language.
+	qRecent := url.Values{}
+	qRecent.Set("SortBy", "DateCreated")
+	qRecent.Set("SortOrder", "Descending")
+	qRecent.Set("Limit", "30")
+	if items, err := queryItems(qRecent); err != nil {
+		return nil, err
+	} else if hit := matchMovie(items); hit != nil {
+		return hit, nil
+	}
+
+	// 2. Exact Path lookup (~15ms): finds older movies in large libraries even with pure Japanese titles.
+	candidates := make([]string, 0, len(embyFilePaths)+1)
+	for _, fp := range embyFilePaths {
+		fp = strings.ReplaceAll(strings.TrimSpace(fp), `\`, "/")
+		if fp != "" && strings.HasSuffix(strings.ToLower(fp), ".strm") {
+			candidates = append(candidates, fp)
 		}
 	}
-	for i := range payload.Items {
-		it := &payload.Items[i]
-		if strings.Contains(strings.ToUpper(it.Path), wantCode) || strings.Contains(strings.ToUpper(it.Name), wantCode) {
-			return it, nil
+	if len(candidates) == 0 && embyFolderPath != "" && wantCode != "" {
+		candidates = append(candidates, path.Join(strings.ReplaceAll(strings.TrimSpace(embyFolderPath), `\`, "/"), wantCode+".strm"))
+	}
+	for _, fp := range candidates {
+		qPath := url.Values{}
+		qPath.Set("Path", fp)
+		qPath.Set("Limit", "5")
+		if items, err := queryItems(qPath); err == nil && len(items) > 0 {
+			return &items[0], nil
+		}
+	}
+
+	// 3. Fallback SearchTerm lookup
+	if wantCode != "" {
+		qSearch := url.Values{}
+		qSearch.Set("SearchTerm", code)
+		qSearch.Set("Limit", "20")
+		if items, err := queryItems(qSearch); err != nil {
+			return nil, err
+		} else if hit := matchMovie(items); hit != nil {
+			return hit, nil
 		}
 	}
 	return nil, nil
@@ -294,7 +426,7 @@ func (c *Client) ListAllMovies(ctx context.Context, serverURL, apiKey, parentLib
 		q := url.Values{}
 		q.Set("Recursive", "true")
 		q.Set("IncludeItemTypes", "Movie")
-		q.Set("Fields", "ProviderIds,Path,ImageTags,BackdropImageTags,LocalTrailerCount,PartCount")
+		q.Set("Fields", "ProviderIds,Path,ImageTags,BackdropImageTags,LocalTrailerCount,PartCount,MediaStreams,RunTimeTicks")
 		q.Set("StartIndex", fmt.Sprintf("%d", start))
 		q.Set("Limit", fmt.Sprintf("%d", pageSize))
 		if strings.TrimSpace(parentLibraryID) != "" {
@@ -314,6 +446,173 @@ func (c *Client) ListAllMovies(ctx context.Context, serverURL, apiKey, parentLib
 		}
 	}
 	return out, nil
+}
+
+// GetAdminUserID resolves and caches an Emby administrator UserId (needed by PlaybackInfo & AdditionalParts).
+func (c *Client) GetAdminUserID(ctx context.Context, serverURL, apiKey string) (string, error) {
+	key := strings.TrimRight(strings.TrimSpace(serverURL), "/")
+	c.userMu.RLock()
+	if uid := c.adminUserID[key]; uid != "" {
+		c.userMu.RUnlock()
+		return uid, nil
+	}
+	c.userMu.RUnlock()
+
+	var users []struct {
+		ID     string `json:"Id"`
+		Policy struct {
+			IsAdministrator bool `json:"IsAdministrator"`
+		} `json:"Policy"`
+	}
+	if _, _, err := c.doJSON(ctx, http.MethodGet, embyEndpoint(serverURL, "/Users"), apiKey, nil, &users); err != nil {
+		return "", err
+	}
+	picked := ""
+	for _, u := range users {
+		if u.ID != "" && u.Policy.IsAdministrator {
+			picked = u.ID
+			break
+		}
+	}
+	if picked == "" {
+		for _, u := range users {
+			if u.ID != "" {
+				picked = u.ID
+				break
+			}
+		}
+	}
+	if picked == "" {
+		return "", errors.New("未在 Emby 中找到可用用户")
+	}
+	c.userMu.Lock()
+	c.adminUserID[key] = picked
+	c.userMu.Unlock()
+	return picked, nil
+}
+
+// ProbeMediaInfo calls Emby native POST /Items/{ItemId}/PlaybackInfo?AutoOpenLiveStream=false
+// so Emby executes ffprobe once on the .strm stream and persists video/audio streams & duration
+// in its database. Subsequent client playback starts instantaneously with zero ffprobe stall.
+// For stacked multi-part movies (cd1/cd2/...), AdditionalParts are probed as well.
+func (c *Client) ProbeMediaInfo(ctx context.Context, serverURL, apiKey, itemID string) (*MediaInfoSummary, error) {
+	itemID = strings.TrimSpace(itemID)
+	if itemID == "" {
+		return nil, errors.New("Emby ItemId 不能为空")
+	}
+	started := time.Now()
+	userID, err := c.GetAdminUserID(ctx, serverURL, apiKey)
+	if err != nil {
+		return nil, err
+	}
+	sum, err := c.probeSingleItem(ctx, serverURL, apiKey, userID, itemID)
+	if err != nil {
+		return nil, err
+	}
+	sum.PartsProbed = 1
+
+	// Best-effort probe stacked AdditionalParts (cd2/cd3/...) so multi-part works also start instantly.
+	var partsResp struct {
+		Items []struct {
+			ID string `json:"Id"`
+		} `json:"Items"`
+	}
+	ep := fmt.Sprintf("/Videos/%s/AdditionalParts?UserId=%s", url.PathEscape(itemID), url.QueryEscape(userID))
+	if _, _, pErr := c.doJSON(ctx, http.MethodGet, embyEndpoint(serverURL, ep), apiKey, nil, &partsResp); pErr == nil {
+		for _, part := range partsResp.Items {
+			pid := strings.TrimSpace(part.ID)
+			if pid == "" || pid == itemID || ctx.Err() != nil {
+				continue
+			}
+			if _, aErr := c.probeSingleItem(ctx, serverURL, apiKey, userID, pid); aErr == nil {
+				sum.PartsProbed++
+			}
+		}
+	}
+	sum.ElapsedMs = time.Since(started).Milliseconds()
+	return sum, nil
+}
+
+func (c *Client) probeSingleItem(ctx context.Context, serverURL, apiKey, userID, itemID string) (*MediaInfoSummary, error) {
+	ep := fmt.Sprintf("/Items/%s/PlaybackInfo?UserId=%s&AutoOpenLiveStream=false", url.PathEscape(itemID), url.QueryEscape(userID))
+	reqBody := map[string]any{
+		"DeviceProfile": map[string]any{
+			"MaxStreamingBitrate": 140000000,
+			"DirectPlayProfiles": []map[string]any{
+				{"Type": "Video"},
+			},
+		},
+	}
+	var resp struct {
+		MediaSources []struct {
+			Container    string            `json:"Container"`
+			Bitrate      int64             `json:"Bitrate"`
+			Size         int64             `json:"Size"`
+			RunTimeTicks int64             `json:"RunTimeTicks"`
+			MediaStreams []EmbyMediaStream `json:"MediaStreams"`
+		} `json:"MediaSources"`
+	}
+	if _, _, err := c.doJSON(ctx, http.MethodPost, embyEndpoint(serverURL, ep), apiKey, reqBody, &resp); err != nil {
+		return nil, err
+	}
+	sum := &MediaInfoSummary{ItemID: itemID}
+	for _, ms := range resp.MediaSources {
+		if len(ms.MediaStreams) == 0 && len(resp.MediaSources) > 1 {
+			continue
+		}
+		sum.Container = ms.Container
+		sum.Bitrate = ms.Bitrate
+		sum.Size = ms.Size
+		if ms.RunTimeTicks > 0 {
+			sum.DurationSec = ms.RunTimeTicks / 10_000_000
+		}
+		fillStreamsIntoSummary(sum, ms.MediaStreams)
+		if sum.StreamCount > 0 {
+			break
+		}
+	}
+	if sum.StreamCount == 0 {
+		return sum, errors.New("Emby 未能提取到音视频流信息（请检查 .strm 直链是否可达）")
+	}
+	return sum, nil
+}
+
+func fillStreamsIntoSummary(sum *MediaInfoSummary, streams []EmbyMediaStream) {
+	if sum == nil {
+		return
+	}
+	sum.StreamCount = len(streams)
+	for _, st := range streams {
+		switch strings.ToLower(strings.TrimSpace(st.Type)) {
+		case "video":
+			if sum.VideoCodec == "" {
+				sum.VideoCodec = st.Codec
+			}
+			if st.Width > sum.Width {
+				sum.Width = st.Width
+			}
+			if st.Height > sum.Height {
+				sum.Height = st.Height
+			}
+		case "audio":
+			if sum.AudioCodec == "" {
+				sum.AudioCodec = st.Codec
+			}
+		}
+	}
+}
+
+// SummarizeMovieMediaStreams formats MediaInfo already present on an EmbyMovieItem.
+func SummarizeMovieMediaStreams(m *EmbyMovieItem) string {
+	if m == nil || len(m.MediaStreams) == 0 {
+		return ""
+	}
+	sum := &MediaInfoSummary{
+		ItemID:      m.ID,
+		DurationSec: m.RunTimeTicks / 10_000_000,
+	}
+	fillStreamsIntoSummary(sum, m.MediaStreams)
+	return sum.Label()
 }
 
 // Bootstrap executes full zero-touch Emby initialization:

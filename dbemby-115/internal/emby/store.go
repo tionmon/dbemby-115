@@ -21,6 +21,7 @@ type ItemRecord struct {
 	TrailerURL    string   `json:"trailerUrl,omitempty"`
 	Title         string   `json:"title,omitempty"`
 	ScrapedSource string   `json:"scrapedSource,omitempty"`
+	MediaInfo     string   `json:"mediaInfo,omitempty"`
 	Status        string   `json:"status"` // scraping | scraped | pending_115 | scanning | ready | error
 	ErrorMessage  string   `json:"errorMessage,omitempty"`
 	LastElapsedMs int64    `json:"lastElapsedMs,omitempty"`
@@ -76,6 +77,7 @@ func NewStore(writeDB, readDB *sql.DB) (*Store, error) {
 			trailer_url     TEXT NOT NULL DEFAULT '',
 			title           TEXT NOT NULL DEFAULT '',
 			scraped_source  TEXT NOT NULL DEFAULT '',
+			media_info      TEXT NOT NULL DEFAULT '',
 			status          TEXT NOT NULL DEFAULT 'ready',
 			error_msg       TEXT NOT NULL DEFAULT '',
 			last_elapsed_ms INTEGER NOT NULL DEFAULT 0,
@@ -87,6 +89,7 @@ func NewStore(writeDB, readDB *sql.DB) (*Store, error) {
 		if _, err := writeDB.Exec(schema); err != nil {
 			return nil, err
 		}
+		_, _ = writeDB.Exec(`ALTER TABLE emby_items ADD COLUMN media_info TEXT NOT NULL DEFAULT ''`)
 		if err := s.reload(); err != nil {
 			return nil, err
 		}
@@ -98,7 +101,7 @@ func (s *Store) reload() error {
 	if s.readDB == nil {
 		return nil
 	}
-	rows, err := s.readDB.Query(`SELECT code, emby_item_id, server_id, strm_dir, strm_files_json, trailer_url, title, scraped_source, status, error_msg, last_elapsed_ms, updated_at FROM emby_items`)
+	rows, err := s.readDB.Query(`SELECT code, emby_item_id, server_id, strm_dir, strm_files_json, trailer_url, title, scraped_source, media_info, status, error_msg, last_elapsed_ms, updated_at FROM emby_items`)
 	if err != nil {
 		return err
 	}
@@ -110,7 +113,7 @@ func (s *Store) reload() error {
 		var filesJSON string
 		if err := rows.Scan(
 			&rec.Code, &rec.EmbyItemID, &rec.ServerID, &rec.StrmDir,
-			&filesJSON, &rec.TrailerURL, &rec.Title, &rec.ScrapedSource,
+			&filesJSON, &rec.TrailerURL, &rec.Title, &rec.ScrapedSource, &rec.MediaInfo,
 			&rec.Status, &rec.ErrorMessage, &rec.LastElapsedMs, &rec.UpdatedAt,
 		); err != nil {
 			continue
@@ -185,8 +188,8 @@ func (s *Store) Upsert(rec ItemRecord) error {
 	if s.db != nil {
 		s.writeMu.Lock()
 		_, err := s.db.Exec(`
-			INSERT INTO emby_items (code, emby_item_id, server_id, strm_dir, strm_files_json, trailer_url, title, scraped_source, status, error_msg, last_elapsed_ms, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO emby_items (code, emby_item_id, server_id, strm_dir, strm_files_json, trailer_url, title, scraped_source, media_info, status, error_msg, last_elapsed_ms, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(code) DO UPDATE SET
 				emby_item_id = CASE WHEN excluded.emby_item_id <> '' THEN excluded.emby_item_id ELSE emby_items.emby_item_id END,
 				server_id = CASE WHEN excluded.server_id <> '' THEN excluded.server_id ELSE emby_items.server_id END,
@@ -195,11 +198,12 @@ func (s *Store) Upsert(rec ItemRecord) error {
 				trailer_url = CASE WHEN excluded.trailer_url <> '' THEN excluded.trailer_url ELSE emby_items.trailer_url END,
 				title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE emby_items.title END,
 				scraped_source = CASE WHEN excluded.scraped_source <> '' THEN excluded.scraped_source ELSE emby_items.scraped_source END,
+				media_info = CASE WHEN excluded.media_info <> '' THEN excluded.media_info ELSE emby_items.media_info END,
 				status = excluded.status,
 				error_msg = excluded.error_msg,
 				last_elapsed_ms = CASE WHEN excluded.last_elapsed_ms > 0 THEN excluded.last_elapsed_ms ELSE emby_items.last_elapsed_ms END,
 				updated_at = excluded.updated_at
-		`, rec.Code, rec.EmbyItemID, rec.ServerID, rec.StrmDir, string(filesJSON), rec.TrailerURL, rec.Title, rec.ScrapedSource, rec.Status, rec.ErrorMessage, rec.LastElapsedMs, rec.UpdatedAt)
+		`, rec.Code, rec.EmbyItemID, rec.ServerID, rec.StrmDir, string(filesJSON), rec.TrailerURL, rec.Title, rec.ScrapedSource, rec.MediaInfo, rec.Status, rec.ErrorMessage, rec.LastElapsedMs, rec.UpdatedAt)
 		s.writeMu.Unlock()
 		if err != nil {
 			return err
@@ -229,6 +233,9 @@ func (s *Store) Upsert(rec ItemRecord) error {
 		}
 		if rec.ScrapedSource == "" {
 			rec.ScrapedSource = prev.ScrapedSource
+		}
+		if rec.MediaInfo == "" {
+			rec.MediaInfo = prev.MediaInfo
 		}
 		if rec.LastElapsedMs == 0 {
 			rec.LastElapsedMs = prev.LastElapsedMs

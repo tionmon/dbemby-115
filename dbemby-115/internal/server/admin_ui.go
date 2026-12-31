@@ -1201,8 +1201,51 @@ const adminHTML = `<!doctype html>
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
-      flex-wrap: wrap;
+      gap: 12px;
+      flex-wrap: nowrap;
+      min-width: 0;
+    }
+    .pl-top-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+    }
+    .pl-top-left > .mono,
+    .pl-top-left > .pill {
+      flex: 0 0 auto;
+      white-space: nowrap;
+    }
+    .pl-title {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .pl-top-right {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+      flex: 0 0 auto;
+      white-space: nowrap;
+    }
+    .pl-resume-btn {
+      min-width: 146px;
+      justify-content: center;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .pl-del-btn {
+      flex: 0 0 auto;
+      white-space: nowrap;
+    }
+    @media (max-width: 600px) {
+      .pl-top { flex-wrap: wrap; }
+      .pl-top-right { width: 100%; justify-content: flex-end; }
     }
     .pl-bar-bg {
       height: 6px;
@@ -3026,6 +3069,7 @@ const adminHTML = `<!doctype html>
                 <div class="row">
                   <button id="embyTestBtn" type="button" class="btn btn-sm">测试连通与目录</button>
                   <button id="embySyncBtn" type="button" class="btn btn-sm">同步 Emby 媒体库</button>
+                  <button id="embyProbeAllBtn" type="button" class="btn btn-sm">补提取 MediaInfo</button>
                 </div>
               </div>
               <label class="check-line">
@@ -3076,6 +3120,7 @@ const adminHTML = `<!doctype html>
                 <label class="check-chip"><input id="embyCfgWriteNfo" type="checkbox" checked /><span>并发预写 movie.nfo</span></label>
                 <label class="check-chip"><input id="embyCfgWriteArt" type="checkbox" checked /><span>并发下载封面与高清剧照</span></label>
                 <label class="check-chip"><input id="embyCfgWriteTr" type="checkbox" checked /><span>写入本地 trailers/trailer.strm</span></label>
+                <label class="check-chip"><input id="embyCfgMediaInfo" type="checkbox" checked /><span>入库后自动预提取 MediaInfo（秒起播）</span></label>
                 <label class="check-chip"><input id="embyCfgSyncMtt" type="checkbox" checked /><span>自动同步地址/Key 到 MTT</span></label>
                 <div class="row" style="gap:6px">
                   <span class="sub">剧照上限</span>
@@ -3181,7 +3226,7 @@ const adminHTML = `<!doctype html>
                       <th>番号</th>
                       <th>状态</th>
                       <th>标题 / 来源</th>
-                      <th>STRM 文件</th>
+                      <th>STRM / 媒体信息</th>
                       <th>耗时</th>
                       <th>操作</th>
                     </tr>
@@ -5278,7 +5323,7 @@ const adminHTML = `<!doctype html>
               const top = document.createElement("div");
               top.className = "pl-top";
               const left = document.createElement("div");
-              left.className = "row";
+              left.className = "pl-top-left";
               const codeEl = document.createElement("span");
               codeEl.className = "mono";
               codeEl.style.fontWeight = "700";
@@ -5288,12 +5333,14 @@ const adminHTML = `<!doctype html>
               stPill.className = "pill " + (it.status === "completed" ? "ok" : it.status === "quick_preview" ? "warn" : "");
               stPill.textContent = PL_STATUS_LABELS[it.status] || it.status;
               const nameEl = document.createElement("span");
-              nameEl.className = "sub";
-              nameEl.textContent = it.title || it.fileName || "";
+              nameEl.className = "sub pl-title";
+              const fullTitle = it.title || it.fileName || "";
+              nameEl.textContent = fullTitle;
+              if (fullTitle) nameEl.title = fullTitle;
               left.append(codeEl, stPill, nameEl);
 
               const right = document.createElement("div");
-              right.className = "row";
+              right.className = "pl-top-right";
               let resumeLabel = null;
               let isCopy = false;
               if (it.sourceUrl && /^https?:\/\//i.test(it.sourceUrl)) {
@@ -5303,14 +5350,14 @@ const adminHTML = `<!doctype html>
                   isCopy = true;
                   const cpBtn = document.createElement("button");
                   cpBtn.type = "button";
-                  cpBtn.className = "btn btn-sm btn-primary";
+                  cpBtn.className = "btn btn-sm btn-primary pl-resume-btn";
                   cpBtn.textContent = "复制续播链 (" + fmtDurationSec(it.positionSec) + ")";
                   cpBtn.onclick = () => copyText(it.sourceUrl, "已复制 " + (it.code || it.workKey) + " 播放链接");
                   resumeLabel = cpBtn;
                   right.append(cpBtn);
                 } else {
                   const a = document.createElement("a");
-                  a.className = "btn btn-sm btn-primary";
+                  a.className = "btn btn-sm btn-primary pl-resume-btn";
                   a.href = buildPlayerHref(it.sourceUrl, isVr);
                   a.textContent = "▶ 续播 (" + fmtDurationSec(it.positionSec) + ")";
                   resumeLabel = a;
@@ -5319,7 +5366,7 @@ const adminHTML = `<!doctype html>
               }
               const del = document.createElement("button");
               del.type = "button";
-              del.className = "btn btn-sm";
+              del.className = "btn btn-sm pl-del-btn";
               del.textContent = "删除";
               del.onclick = async () => {
                 del.disabled = true;
@@ -7212,6 +7259,7 @@ const adminHTML = `<!doctype html>
         if (s.writeNfo) parts.push("NFO");
         if (s.writeArtwork) parts.push("图");
         if (s.writeTrailer) parts.push("预告");
+        if (s.extractMediaInfo !== false) parts.push("MediaInfo");
         $("embyStatMode").textContent = parts.length ? parts.join(" + ") : "仅 STRM";
       }
       if (st) {
@@ -7243,6 +7291,7 @@ const adminHTML = `<!doctype html>
         $("embyCfgWriteNfo").checked = s.writeNfo !== false;
         $("embyCfgWriteArt").checked = s.writeArtwork !== false;
         $("embyCfgWriteTr").checked = s.writeTrailer !== false;
+        $("embyCfgMediaInfo").checked = s.extractMediaInfo !== false;
         $("embyCfgSyncMtt").checked = s.autoSyncMtt !== false;
         $("embyCfgMaxBd").value = s.maxBackdrops ?? 6;
         if (!$("embyBootLocalDir").value && s.strmLocalDir) $("embyBootLocalDir").value = s.strmLocalDir;
@@ -7266,6 +7315,7 @@ const adminHTML = `<!doctype html>
           writeNfo: $("embyCfgWriteNfo").checked,
           writeArtwork: $("embyCfgWriteArt").checked,
           writeTrailer: $("embyCfgWriteTr").checked,
+          extractMediaInfo: $("embyCfgMediaInfo").checked,
           autoSyncMtt: $("embyCfgSyncMtt").checked,
           maxBackdrops: parseNumOr($("embyCfgMaxBd").value, 6),
         };
@@ -7314,6 +7364,18 @@ const adminHTML = `<!doctype html>
         toast("Emby 同步完成：扫描 " + (sr.scanned || 0) + " 部，匹配番号 " + (sr.matched || 0) + " 部（" + (sr.elapsedMs || 0) + "ms）");
         loadEmbyItems();
       } catch (e) { toast("同步失败：" + e.message); }
+    };
+
+    $("embyProbeAllBtn").onclick = async () => {
+      const btn = $("embyProbeAllBtn");
+      btn.disabled = true;
+      btn.textContent = "提取中…";
+      try {
+        const r = await api("/api/emby/mediainfo", { method: "POST", body: JSON.stringify({ limit: 50 }) });
+        toast("MediaInfo 补提取完成：新提取 " + (r.probed || 0) + " 部 · 已有跳过 " + (r.skipped || 0) + " 部（" + ((r.elapsedMs || 0) / 1000).toFixed(1) + "s）");
+        loadEmbyItems();
+      } catch (e) { toast("补提取失败：" + e.message); }
+      finally { btn.disabled = false; btn.textContent = "补提取 MediaInfo"; }
     };
 
     $("embyBootRunBtn").onclick = async () => {
@@ -7399,7 +7461,8 @@ const adminHTML = `<!doctype html>
 
           const tdFiles = document.createElement("td");
           tdFiles.className = "mono";
-          tdFiles.textContent = Array.isArray(it.strmFiles) && it.strmFiles.length ? it.strmFiles.join(", ") : (it.strmDir || "-");
+          const strmTxt = Array.isArray(it.strmFiles) && it.strmFiles.length ? it.strmFiles.join(", ") : (it.strmDir || "-");
+          tdFiles.textContent = it.mediaInfo ? (strmTxt + " · " + it.mediaInfo) : strmTxt;
 
           const tdMs = document.createElement("td");
           tdMs.className = "mono";

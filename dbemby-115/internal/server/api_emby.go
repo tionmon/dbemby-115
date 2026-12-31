@@ -25,6 +25,7 @@ func (s *Server) registerEmbyRoutes() {
 	s.mux.HandleFunc("POST /api/emby/test", s.requireAuth(s.handleEmbyTest))
 	s.mux.HandleFunc("POST /api/emby/bootstrap", s.requireAuth(s.handleEmbyBootstrap))
 	s.mux.HandleFunc("POST /api/emby/sync", s.requireAuth(s.handleEmbySync))
+	s.mux.HandleFunc("POST /api/emby/mediainfo", s.requireAuth(s.handleEmbyMediaInfoExtract))
 	s.mux.HandleFunc("GET /api/emby/items", s.requireAuth(s.handleEmbyItemsList))
 	s.mux.HandleFunc("DELETE /api/emby/items/{code}", s.requireAuth(s.handleEmbyItemDelete))
 	s.mux.HandleFunc("POST /api/emby/prewarm", s.requireAuth(s.handleEmbyPrewarm))
@@ -181,6 +182,70 @@ func (s *Server) handleEmbySync(w http.ResponseWriter, r *http.Request) {
 		"ok":     true,
 		"result": res,
 		"stats":  s.emby.Store().Stats(),
+	})
+}
+
+func (s *Server) handleEmbyMediaInfoExtract(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Code  string `json:"code"`
+		Limit int    `json:"limit"`
+	}
+	_ = readJSONBody(r, &body)
+
+	// Single-item MediaInfo extraction if code specified
+	if norm := media.NormalizeCode(body.Code); norm != "" {
+		rec, ok := s.emby.Store().Get(norm)
+		cfg := s.emby.Config()
+		if !ok || rec.EmbyItemID == "" {
+			// Try finding directly in Emby
+			ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+			found, err := s.emby.Client().FindMovieByCode(ctx, cfg.ServerURL, cfg.APIKey, norm, emby.EmbyWorkDir(cfg.StrmEmbyPath, norm))
+			cancel()
+			if err != nil || found == nil {
+				writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "Emby 中尚未找到该影片"})
+				return
+			}
+			rec.EmbyItemID = found.ID
+			rec.ServerID = found.ServerID
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		sum, err := s.emby.Client().ProbeMediaInfo(ctx, cfg.ServerURL, cfg.APIKey, rec.EmbyItemID)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		label := sum.Label()
+		_ = s.emby.Store().Upsert(emby.ItemRecord{
+			Code:       norm,
+			EmbyItemID: rec.EmbyItemID,
+			ServerID:   rec.ServerID,
+			MediaInfo:  label,
+			Status:     "ready",
+		})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"code":      norm,
+			"mediaInfo": label,
+			"summary":   sum,
+		})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+	probed, skipped, failed, elapsedMs, err := s.emby.ExtractMissingMediaInfo(ctx, body.Limit)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"probed":    probed,
+		"skipped":   skipped,
+		"failed":    failed,
+		"elapsedMs": elapsedMs,
+		"stats":     s.emby.Store().Stats(),
 	})
 }
 
