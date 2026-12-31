@@ -159,19 +159,35 @@ func (s *TrailerService) ApplySettings(rt *RuntimeSettings) {
 	}
 }
 
+func (s *TrailerService) CloseIdleConnections() {
+	s.mu.RLock()
+	sc := s.streamHTTP
+	pc := s.probeHTTP
+	s.mu.RUnlock()
+	if sc != nil {
+		sc.CloseIdleConnections()
+	}
+	if pc != nil && pc != sc {
+		pc.CloseIdleConnections()
+	}
+}
+
 // Sign builds a compact HMAC-SHA256 signature for Emby .strm & HLS segment URLs.
 func (s *TrailerService) Sign(payload string) string {
+	if s.hmacSecret == "" {
+		return ""
+	}
 	mac := hmac.New(sha256.New, []byte(s.hmacSecret))
 	mac.Write([]byte(payload))
 	return hex.EncodeToString(mac.Sum(nil))[:24]
 }
 
 func (s *TrailerService) Verify(payload, sig string) bool {
-	if sig == "" {
+	if sig == "" || s.hmacSecret == "" {
 		return false
 	}
 	expected := s.Sign(payload)
-	return hmac.Equal([]byte(expected), []byte(sig))
+	return expected != "" && hmac.Equal([]byte(expected), []byte(sig))
 }
 
 func (s *TrailerService) SignStream(number, provider, id string) string {
@@ -180,6 +196,62 @@ func (s *TrailerService) SignStream(number, provider, id string) string {
 
 func (s *TrailerService) VerifyStream(number, provider, id, sig string) bool {
 	return s.Verify("stream\x00"+strings.ToUpper(strings.TrimSpace(number))+"\x00"+strings.TrimSpace(provider)+"\x00"+strings.TrimSpace(id), sig)
+}
+
+// SignStreamWithOptions signs a temporary trailer stream URL binding mode and expiry timestamp.
+func (s *TrailerService) SignStreamWithOptions(number, provider, id, mode string, exp int64) string {
+	return s.Sign("stream\x00" + strings.ToUpper(strings.TrimSpace(number)) + "\x00" + strings.TrimSpace(provider) + "\x00" + strings.TrimSpace(id) + "\x00mode=" + strings.TrimSpace(mode) + "\x00exp=" + strconv.FormatInt(exp, 10))
+}
+
+// VerifyStreamRequest verifies either an expiring signed stream URL (when exp is present)
+// or a legacy permanent Emby .strm signature. signedProxy is true only when mode=proxy
+// was explicitly bound into a valid expiring signature.
+func (s *TrailerService) VerifyStreamRequest(number, provider, id, mode, expStr, sig string) (valid bool, signedProxy bool) {
+	if sig == "" || s.hmacSecret == "" {
+		return false, false
+	}
+	expStr = strings.TrimSpace(expStr)
+	if expStr != "" {
+		exp, err := strconv.ParseInt(expStr, 10, 64)
+		if err != nil || exp <= 0 || time.Now().Unix() > exp {
+			return false, false
+		}
+		if s.Verify("stream\x00"+strings.ToUpper(strings.TrimSpace(number))+"\x00"+strings.TrimSpace(provider)+"\x00"+strings.TrimSpace(id)+"\x00mode="+strings.TrimSpace(mode)+"\x00exp="+strconv.FormatInt(exp, 10), sig) {
+			return true, strings.TrimSpace(mode) == "proxy"
+		}
+		return false, false
+	}
+	return s.VerifyStream(number, provider, id, sig), false
+}
+
+// BuildExpiringSTRMURL generates a short-lived HMAC-signed trailer stream URL
+// suitable for browser playback (binding optional mode=proxy into the signature).
+func (s *TrailerService) BuildExpiringSTRMURL(publicBaseURL, number, provider, id string, proxyMode bool, ttl time.Duration) string {
+	base := strings.TrimRight(strings.TrimSpace(publicBaseURL), "/")
+	if base == "" {
+		base = "http://127.0.0.1:9300"
+	}
+	if ttl <= 0 {
+		ttl = 2 * time.Hour
+	}
+	exp := time.Now().Add(ttl).Unix()
+	mode := ""
+	if proxyMode {
+		mode = "proxy"
+	}
+	q := url.Values{}
+	if provider != "" {
+		q.Set("provider", provider)
+	}
+	if id != "" {
+		q.Set("id", id)
+	}
+	if mode != "" {
+		q.Set("mode", mode)
+	}
+	q.Set("exp", strconv.FormatInt(exp, 10))
+	q.Set("sig", s.SignStreamWithOptions(number, provider, id, mode, exp))
+	return fmt.Sprintf("%s/api/v1/trailers/stream/%s?%s", base, url.PathEscape(number), q.Encode())
 }
 
 func (s *TrailerService) SignSegment(targetURL, referer string) string {
@@ -671,6 +743,10 @@ func (s *TrailerService) ResolveBestMP4WithOptions(ctx context.Context, number s
 
 // ServeStream handles GET/HEAD /api/v1/trailers/stream/{number} for Emby/Jellyfin playback.
 func (s *TrailerService) ServeStream(w http.ResponseWriter, r *http.Request, number, publicBaseURL string) {
+	s.serveStreamWithAuth(w, r, number, publicBaseURL, false)
+}
+
+func (s *TrailerService) serveStreamWithAuth(w http.ResponseWriter, r *http.Request, number, publicBaseURL string, allowProxyOverride bool) {
 	provider := strings.TrimSpace(r.URL.Query().Get("provider"))
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
 	modeOverride := strings.TrimSpace(r.URL.Query().Get("mode")) // proxy | redirect
@@ -682,6 +758,10 @@ func (s *TrailerService) ServeStream(w http.ResponseWriter, r *http.Request, num
 	if modeOverride == "redirect" {
 		useProxy = false
 	} else if modeOverride == "proxy" {
+		if !useProxy && !allowProxyOverride {
+			http.Error(w, "proxy mode not authorized", http.StatusForbidden)
+			return
+		}
 		useProxy = true
 	}
 
@@ -791,6 +871,35 @@ func (s *TrailerService) ServeStream(w http.ResponseWriter, r *http.Request, num
 	http.Error(w, msg, http.StatusBadGateway)
 }
 
+func sanitizeStreamContentType(rawCT, fallback string) (string, bool) {
+	ct := strings.TrimSpace(rawCT)
+	if ct == "" {
+		return fallback, true
+	}
+	mediaType := strings.ToLower(strings.TrimSpace(strings.Split(ct, ";")[0]))
+	switch {
+	case strings.HasPrefix(mediaType, "video/"),
+		strings.HasPrefix(mediaType, "audio/"),
+		mediaType == "application/octet-stream",
+		mediaType == "binary/octet-stream",
+		mediaType == "application/mp4",
+		mediaType == "application/x-mpegurl",
+		mediaType == "application/vnd.apple.mpegurl",
+		mediaType == "application/dash+xml":
+		return mediaType, true
+	case mediaType == "text/html",
+		mediaType == "application/xhtml+xml",
+		mediaType == "image/svg+xml",
+		strings.Contains(mediaType, "javascript"),
+		strings.Contains(mediaType, "ecmascript"),
+		strings.HasPrefix(mediaType, "text/xml"),
+		mediaType == "application/xml":
+		return "", false
+	default:
+		return fallback, true
+	}
+}
+
 func (s *TrailerService) proxyMP4Stream(w http.ResponseWriter, r *http.Request, cand TrailerCandidate) (int64, bool, error) {
 	s.mu.RLock()
 	hc := s.streamHTTP
@@ -822,14 +931,19 @@ func (s *TrailerService) proxyMP4Stream(w http.ResponseWriter, r *http.Request, 
 		return 0, false, fmt.Errorf("upstream %s HTTP %d", cand.Provider, resp.StatusCode)
 	}
 
-	for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
+	safeCT, okCT := sanitizeStreamContentType(resp.Header.Get("Content-Type"), "video/mp4")
+	if !okCT {
+		return 0, false, fmt.Errorf("upstream %s returned unsafe content-type %q", cand.Provider, resp.Header.Get("Content-Type"))
+	}
+
+	for _, h := range []string{"Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
 		if v := resp.Header.Get(h); v != "" {
 			w.Header().Set(h, v)
 		}
 	}
-	if w.Header().Get("Content-Type") == "" {
-		w.Header().Set("Content-Type", "video/mp4")
-	}
+	w.Header().Set("Content-Type", safeCT)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox")
 	if w.Header().Get("Accept-Ranges") == "" {
 		w.Header().Set("Accept-Ranges", "bytes")
 	}
@@ -851,7 +965,10 @@ func (s *TrailerService) proxyHLSPlaylist(w http.ResponseWriter, r *http.Request
 	hc := s.streamHTTP
 	s.mu.RUnlock()
 
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, cand.URL, nil)
+	reqCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, cand.URL, nil)
 	if err != nil {
 		return err
 	}
@@ -884,6 +1001,8 @@ func (s *TrailerService) proxyHLSPlaylist(w http.ResponseWriter, r *http.Request
 	}
 
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-MTT-Trailer-Source", cand.Provider)
 	w.Header().Set("X-MTT-Trailer-Quality", cand.Quality)
@@ -994,7 +1113,13 @@ func (s *TrailerService) ServeSegment(w http.ResponseWriter, r *http.Request, pu
 		return
 	}
 
-	reqCtx, reqCancel := context.WithCancel(r.Context())
+	var reqCtx context.Context
+	var reqCancel context.CancelFunc
+	if isHLSURL(targetURL) {
+		reqCtx, reqCancel = context.WithTimeout(r.Context(), 15*time.Second)
+	} else {
+		reqCtx, reqCancel = context.WithCancel(r.Context())
+	}
 	defer reqCancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
@@ -1023,7 +1148,9 @@ func (s *TrailerService) ServeSegment(w http.ResponseWriter, r *http.Request, pu
 	}
 
 	if isHLSURL(targetURL) || strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "mpegurl") {
+		readTimer := time.AfterFunc(15*time.Second, reqCancel)
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+		readTimer.Stop()
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
@@ -1035,16 +1162,26 @@ func (s *TrailerService) ServeSegment(w http.ResponseWriter, r *http.Request, pu
 			return
 		}
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "sandbox")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write([]byte(rewritten))
 		return
 	}
 
-	for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"} {
+	safeCT, okCT := sanitizeStreamContentType(resp.Header.Get("Content-Type"), "application/octet-stream")
+	if !okCT {
+		http.Error(w, "unsafe segment content-type", http.StatusBadGateway)
+		return
+	}
+	for _, h := range []string{"Content-Length", "Content-Range", "Accept-Ranges"} {
 		if v := resp.Header.Get(h); v != "" {
 			w.Header().Set(h, v)
 		}
 	}
+	w.Header().Set("Content-Type", safeCT)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = copyWithIdleTimeout(w, resp.Body, idle, reqCancel)
 }
@@ -1147,13 +1284,21 @@ func isHLSURL(u string) bool {
 
 // copyWithIdleTimeout streams bytes using a pooled 64KB buffer on the caller's
 // goroutine (eliminating concurrent Read/Close races and per-read allocations),
-// cancelling the upstream request context when a single Read stalls past idleTimeout.
+// cancelling the upstream request context when a single Read stalls past idleTimeout
+// and bounding stalled downstream writes via http.ResponseController.
 func copyWithIdleTimeout(dst io.Writer, src io.Reader, idleTimeout time.Duration, cancel context.CancelFunc) (int64, error) {
 	bp := streamBufPool.Get().(*[]byte)
 	defer streamBufPool.Put(bp)
 	buf := *bp
 
+	var rc *http.ResponseController
+	if rw, ok := dst.(http.ResponseWriter); ok && idleTimeout > 0 {
+		rc = http.NewResponseController(rw)
+		defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+	}
+
 	var total int64
+	var lastWriteDeadline time.Time
 	var timedOut atomic.Bool
 	var timer *time.Timer
 	if idleTimeout > 0 && cancel != nil {
@@ -1173,6 +1318,13 @@ func copyWithIdleTimeout(dst io.Writer, src io.Reader, idleTimeout time.Duration
 			timer.Stop()
 		}
 		if n > 0 {
+			if rc != nil {
+				now := time.Now()
+				if now.Sub(lastWriteDeadline) >= time.Second {
+					_ = rc.SetWriteDeadline(now.Add(idleTimeout))
+					lastWriteDeadline = now
+				}
+			}
 			nw, werr := dst.Write(buf[:n])
 			total += int64(nw)
 			if werr != nil {

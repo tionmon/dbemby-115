@@ -2463,6 +2463,13 @@ const adminHTML = `<!doctype html>
                   </tbody>
                 </table>
               </div>
+              <div id="avHistPager" class="row" style="justify-content:space-between;align-items:center;margin-top:8px" hidden>
+                <span id="avHistPageInfo" class="sub mono"></span>
+                <div class="row">
+                  <button id="avHistPrevBtn" type="button" class="btn btn-sm">上一页</button>
+                  <button id="avHistNextBtn" type="button" class="btn btn-sm">下一页</button>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -3205,7 +3212,7 @@ const adminHTML = `<!doctype html>
       if (name === "gallery") loadGallery();
       if (name === "playlog") { loadPlaylog(); connectPlaylogSSE(); }
       if (name === "library") loadItems();
-      if (name === "avscan") { loadAvscanStats(); loadAvscanHistory(); loadAvscanSettings(); }
+      if (name === "avscan") { if (avHotDirty) requestAvHotBarRender(); loadAvscanStats(); loadAvscanHistory(); loadAvscanSettings(); }
       if (name === "mttlite") { loadMttHealth(false); loadMttSettings(); loadMttLogs(); }
       if (name === "settings" || name === "trailers") { loadSettings(); if (name === "settings") loadActors(); }
     }
@@ -5343,7 +5350,28 @@ const adminHTML = `<!doctype html>
     const avLatestJobByCode = new Map();   // CODE -> job
     const avCardRefreshers = new Map();    // CODE -> Set<fn>
     let avHotListCache = [];
+    let avHotCodeSet = new Set();
+    let avHotDirty = false;
+    let avHotPreviewGen = 0;
     let avSelectedHotCode = "";
+    let avHistPage = 1;
+    const AV_HIST_PAGE_SIZE = 30;
+
+    function jobTimestamp(j) {
+      if (!j) return 0;
+      return Math.max(j.finishedAt || 0, j.startedAt || 0, j.suspendedAt || 0, j.createdAt || 0);
+    }
+    function jobMessage(j) {
+      return String((j && (j.errorMessage || j.latestLine)) || "").trim();
+    }
+    function requestAvHotBarRender() {
+      if (currentSection !== "avscan") {
+        avHotDirty = true;
+        return;
+      }
+      avHotDirty = false;
+      renderAvHotBar();
+    }
 
     function normActorKey(name) {
       return String(name || "").trim().toLowerCase();
@@ -5433,7 +5461,7 @@ const adminHTML = `<!doctype html>
       avCardRefreshers.get(k).add(fn);
     }
 
-    function triggerAvCardRefresh(code) {
+    function triggerAvCardRefresh(code, skipHotBar) {
       const k = normCodeKey(code);
       const set = avCardRefreshers.get(k);
       if (set) {
@@ -5442,7 +5470,9 @@ const adminHTML = `<!doctype html>
         }
         if (set.size === 0) avCardRefreshers.delete(k);
       }
-      renderAvHotBar();
+      if (!skipHotBar && avHotCodeSet.has(k)) {
+        requestAvHotBarRender();
+      }
     }
 
     function launchPlayRecord(playRecord, code, isVr) {
@@ -5469,11 +5499,12 @@ const adminHTML = `<!doctype html>
         const k = normCodeKey(j && j.code);
         if (!k) return;
         const prev = avLatestJobByCode.get(k);
-        if (!prev || (j.updatedAt || 0) >= (prev.updatedAt || 0)) {
+        if (!prev || jobTimestamp(j) >= jobTimestamp(prev)) {
           avLatestJobByCode.set(k, j);
         }
       });
       runAndPruneAllRefreshers();
+      if (avHotListCache.length) requestAvHotBarRender();
     }
 
     function onAvWorkJobDeleted(oldJob) {
@@ -5482,7 +5513,7 @@ const adminHTML = `<!doctype html>
       let latest = null;
       for (const j of jobsMap.values()) {
         if (normCodeKey(j && j.code) === k) {
-          if (!latest || (j.updatedAt || 0) >= (latest.updatedAt || 0)) latest = j;
+          if (!latest || jobTimestamp(j) >= jobTimestamp(latest)) latest = j;
         }
       }
       if (latest) {
@@ -5518,7 +5549,7 @@ const adminHTML = `<!doctype html>
         }
       } else if (job.status === "error" && avAutoPlayPending.has(k)) {
         avAutoPlayPending.delete(k);
-        toast(k + " 入库失败：" + (job.message || "请检查推送队列"));
+        toast(k + " 入库失败：" + (jobMessage(job) || "请检查推送队列"));
       }
       triggerAvCardRefresh(k);
     }
@@ -5535,7 +5566,10 @@ const adminHTML = `<!doctype html>
         Object.keys(map).forEach((k) => {
           mapSetBounded(avWorkStatusMap, normCodeKey(k), map[k], 200);
         });
-        uniq.forEach((k) => triggerAvCardRefresh(k));
+        uniq.forEach((k) => triggerAvCardRefresh(k, true));
+        if (uniq.some((k) => avHotCodeSet.has(k))) {
+          requestAvHotBarRender();
+        }
       } catch (_) {}
     }
 
@@ -5587,7 +5621,8 @@ const adminHTML = `<!doctype html>
       jobBarEl.textContent = "";
       const left = document.createElement("span");
       const autoTag = avAutoPlayPending.has(k) ? " [完成后自动播放]" : "";
-      left.textContent = "推送任务 #" + job.id + " · " + jobStatusLabel(job.status) + autoTag + (job.message ? (" — " + job.message) : "");
+      const msg = jobMessage(job);
+      left.textContent = "推送任务 #" + job.id + " · " + jobStatusLabel(job.status) + autoTag + (msg ? (" — " + msg) : "");
       const qBtn = document.createElement("button");
       qBtn.type = "button";
       qBtn.className = "btn btn-sm";
@@ -5643,10 +5678,21 @@ const adminHTML = `<!doctype html>
 
     async function toggleInlineMagnetDrawer(drawerEl, code, mode) {
       const k = normCodeKey(code);
+      const abortDrawer = () => {
+        if (drawerEl._magCtrl) {
+          try { drawerEl._magCtrl.abort(); } catch (_) {}
+          drawerEl._magCtrl = null;
+        }
+      };
       if (!drawerEl.hidden && drawerEl.dataset.mode === mode) {
+        abortDrawer();
         drawerEl.hidden = true;
         return;
       }
+      abortDrawer();
+      const ctrl = new AbortController();
+      drawerEl._magCtrl = ctrl;
+      const seq = (drawerEl._magSeq = (drawerEl._magSeq || 0) + 1);
       drawerEl.hidden = false;
       drawerEl.dataset.mode = mode;
       drawerEl.textContent = "";
@@ -5663,7 +5709,7 @@ const adminHTML = `<!doctype html>
       closeBtn.type = "button";
       closeBtn.className = "btn btn-sm";
       closeBtn.textContent = "收起";
-      closeBtn.onclick = () => { drawerEl.hidden = true; };
+      closeBtn.onclick = () => { abortDrawer(); drawerEl.hidden = true; };
       head.append(hTitle, closeBtn);
       drawerEl.append(head);
 
@@ -5698,7 +5744,8 @@ const adminHTML = `<!doctype html>
       drawerEl.append(manualRow);
 
       try {
-        const res = await api("/api/magnets?code=" + encodeURIComponent(k));
+        const res = await api("/api/magnets?code=" + encodeURIComponent(k), { signal: ctrl.signal });
+        if (drawerEl._magSeq !== seq || drawerEl.hidden || !document.body.contains(drawerEl)) return;
         const items = Array.isArray(res.items) ? [...res.items] : [];
         items.sort((a, b) => scoreMagnetItem(b) - scoreMagnetItem(a));
         listBox.textContent = "";
@@ -5753,12 +5800,15 @@ const adminHTML = `<!doctype html>
           listBox.append(row);
         });
       } catch (e) {
+        if ((e && e.name === "AbortError") || drawerEl._magSeq !== seq || drawerEl.hidden || !document.body.contains(drawerEl)) return;
         listBox.textContent = "";
         const errEl = document.createElement("div");
         errEl.className = "sub";
         errEl.style.color = "var(--danger-fg)";
         errEl.textContent = "磁力聚合查询失败：" + e.message + "（可手动粘贴磁力提交）";
         listBox.append(errEl);
+      } finally {
+        if (drawerEl._magCtrl === ctrl) drawerEl._magCtrl = null;
       }
     }
 
@@ -5896,6 +5946,7 @@ const adminHTML = `<!doctype html>
     async function openHotWorkPreview(code) {
       const k = normCodeKey(code);
       const box = $("avHotPreview");
+      const gen = ++avHotPreviewGen;
       if (avSelectedHotCode === k && !box.hidden) {
         avSelectedHotCode = "";
         box.hidden = true;
@@ -5912,10 +5963,12 @@ const adminHTML = `<!doctype html>
       box.append(loading);
 
       await ensureAvActorsLoaded();
+      if (gen !== avHotPreviewGen || avSelectedHotCode !== k) return;
       let prev = null;
       try {
         prev = await fetchAvWorkPreview(k);
       } catch (e) {
+        if (gen !== avHotPreviewGen || avSelectedHotCode !== k) return;
         box.textContent = "";
         const errEl = document.createElement("div");
         errEl.className = "sub";
@@ -5924,7 +5977,7 @@ const adminHTML = `<!doctype html>
         box.append(errEl);
         return;
       }
-      if (avSelectedHotCode !== k) return;
+      if (gen !== avHotPreviewGen || avSelectedHotCode !== k) return;
 
       const w = (prev && prev.work) || {};
       box.textContent = "";
@@ -5935,6 +5988,7 @@ const adminHTML = `<!doctype html>
       if (w.coverUrl) {
         const img = document.createElement("img");
         img.className = "av-hot-cover";
+        img.referrerPolicy = "no-referrer";
         img.alt = k;
         img.src = w.coverUrl;
         img.onerror = () => { img.style.display = "none"; };
@@ -5980,7 +6034,7 @@ const adminHTML = `<!doctype html>
       closeBtn.type = "button";
       closeBtn.className = "btn btn-sm";
       closeBtn.textContent = "关闭";
-      closeBtn.onclick = () => { avSelectedHotCode = ""; box.hidden = true; renderAvHotBar(); };
+      closeBtn.onclick = () => { avHotPreviewGen++; avSelectedHotCode = ""; box.hidden = true; renderAvHotBar(); };
       head.append(left, closeBtn);
       col.append(head);
 
@@ -6019,7 +6073,7 @@ const adminHTML = `<!doctype html>
       box.append(drawer);
 
       const paintDynamic = () => {
-        if (!document.body.contains(box) || avSelectedHotCode !== k) return false;
+        if (!document.body.contains(body) || avSelectedHotCode !== k) return false;
         renderWorkStatusPills(pillsHost, k, prev && prev.inLibrary, 1);
         actorHost.textContent = "";
         const chips = buildActorChipsNode(w.actors);
@@ -6044,6 +6098,7 @@ const adminHTML = `<!doctype html>
         bar.textContent = "";
         const hot = Array.isArray(d.hot) ? d.hot : [];
         avHotListCache = hot;
+        avHotCodeSet = new Set(hot.map((h) => normCodeKey(h.code)).filter(Boolean));
         if (!hot.length) {
           const s = document.createElement("span");
           s.className = "sub";
@@ -6051,7 +6106,7 @@ const adminHTML = `<!doctype html>
           bar.append(s);
           return;
         }
-        renderAvHotBar();
+        requestAvHotBarRender();
         refreshAvWorkStatuses(hot.map((h) => h.code));
       } catch (e) {
         $("avHotBar").textContent = "获取 avscan.cc 统计失败：" + e.message;
@@ -6157,6 +6212,7 @@ const adminHTML = `<!doctype html>
             item.className = "av-frame-item";
             const img = document.createElement("img");
             img.loading = "lazy";
+            img.referrerPolicy = "no-referrer";
             img.alt = f.imageName || "";
             img.src = f.proxyThumbUrl || f.thumbUrl || "";
             const meta = document.createElement("div");
@@ -6227,7 +6283,7 @@ const adminHTML = `<!doctype html>
           });
         }
         renderAvscanResults(res);
-        loadAvscanHistory();
+        loadAvscanHistory(1);
         toast("识图完成，命中 " + (res.results ? res.results.length : 0) + " 部候选");
       } catch (e) {
         toast("识图失败：" + e.message);
@@ -6237,19 +6293,34 @@ const adminHTML = `<!doctype html>
       }
     };
 
-    async function loadAvscanHistory() {
+    async function loadAvscanHistory(targetPage) {
+      if (typeof targetPage === "number" && targetPage >= 1) {
+        avHistPage = Math.floor(targetPage);
+      }
       try {
         const q = encodeURIComponent($("avHistQuery").value.trim());
-        const d = await api("/api/avscan/history?page=1&pageSize=30&q=" + q);
+        const d = await api("/api/avscan/history?page=" + avHistPage + "&pageSize=" + AV_HIST_PAGE_SIZE + "&q=" + q);
         const total = d.total || 0;
+        const totalPages = Math.max(1, Math.ceil(total / AV_HIST_PAGE_SIZE));
+        const items = Array.isArray(d.items) ? d.items : [];
+        if (!items.length && avHistPage > 1 && total > 0) {
+          return loadAvscanHistory(Math.min(avHistPage - 1, totalPages));
+        }
         $("avStatHistory").textContent = String(total);
         const badge = $("navAvscanBadge");
         badge.textContent = String(total);
         badge.hidden = total <= 0;
 
+        const pager = $("avHistPager");
+        if (pager) {
+          pager.hidden = total <= AV_HIST_PAGE_SIZE;
+          $("avHistPageInfo").textContent = "第 " + avHistPage + " / " + totalPages + " 页 · 共 " + total + " 条";
+          $("avHistPrevBtn").disabled = avHistPage <= 1;
+          $("avHistNextBtn").disabled = avHistPage >= totalPages;
+        }
+
         const tbody = $("avHistTbody");
         tbody.textContent = "";
-        const items = Array.isArray(d.items) ? d.items : [];
         if (!items.length) {
           const tr = document.createElement("tr");
           const td = document.createElement("td");
@@ -6301,13 +6372,15 @@ const adminHTML = `<!doctype html>
       }
     }
     $("avHistRefreshBtn").onclick = () => loadAvscanHistory();
-    $("avHistQuery").addEventListener("keydown", (e) => { if (e.key === "Enter") loadAvscanHistory(); });
+    $("avHistQuery").addEventListener("keydown", (e) => { if (e.key === "Enter") loadAvscanHistory(1); });
+    $("avHistPrevBtn").onclick = () => { if (avHistPage > 1) loadAvscanHistory(avHistPage - 1); };
+    $("avHistNextBtn").onclick = () => loadAvscanHistory(avHistPage + 1);
     $("avHistClearBtn").onclick = async () => {
       if (!confirm("确认清空全部识图历史？")) return;
       try {
         await api("/api/avscan/history", { method: "DELETE" });
         toast("已清空识图历史");
-        loadAvscanHistory();
+        loadAvscanHistory(1);
       } catch (e) { toast("清空失败：" + e.message); }
     };
 
@@ -6752,6 +6825,7 @@ const adminHTML = `<!doctype html>
       out.textContent = "正在通过当前所选翻译引擎测试翻译…";
       try {
         const body = collectMttTranslatePatch();
+        delete body.translate_fallback_engine;
         body.text = "新人デビュー 絶頂セックス";
         body.from = "ja";
         body.to = body.translate_target_lang;

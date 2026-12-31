@@ -229,6 +229,10 @@ func (s *Store) migrate() error {
 			`CREATE INDEX IF NOT EXISTS idx_%str_to_text ON %s(to_lang, translated_text)`,
 			s.tablePrefix, s.tbl("translation_cache"),
 		))
+		_, _ = s.writeDB.Exec(fmt.Sprintf(
+			`CREATE INDEX IF NOT EXISTS idx_%str_to_text_ci ON %s(LOWER(to_lang), translated_text)`,
+			s.tablePrefix, s.tbl("translation_cache"),
+		))
 		return nil
 	}
 
@@ -273,6 +277,7 @@ CREATE TABLE IF NOT EXISTS %s (
 );
 CREATE INDEX IF NOT EXISTS idx_%slogs_created ON %s(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_%str_to_text ON %s(to_lang, translated_text);
+CREATE INDEX IF NOT EXISTS idx_%str_to_text_ci ON %s(LOWER(to_lang), translated_text);
 `,
 		s.tbl("schema_migrations"),
 		s.tbl("settings"),
@@ -280,6 +285,8 @@ CREATE INDEX IF NOT EXISTS idx_%str_to_text ON %s(to_lang, translated_text);
 		s.tbl("event_logs"),
 		s.tablePrefix,
 		s.tbl("event_logs"),
+		s.tablePrefix,
+		s.tbl("translation_cache"),
 		s.tablePrefix,
 		s.tbl("translation_cache"),
 	)
@@ -328,15 +335,23 @@ func (s *Store) BackupTo(ctx context.Context, dstPath string) (string, error) {
 
 // BackupNow creates a tagged VACUUM INTO snapshot in backupDir and prunes older backups.
 func (s *Store) BackupNow(tag string, keepCount int) (string, error) {
+	return s.BackupNowContext(context.Background(), tag, keepCount)
+}
+
+// BackupNowContext creates a tagged VACUUM INTO snapshot bound to parentCtx so shutdown cancels immediately.
+func (s *Store) BackupNowContext(parentCtx context.Context, tag string, keepCount int) (string, error) {
 	if s.backupDir == "" {
 		return "", errors.New("backup directory is not configured")
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
 	}
 	tag = reSafeBackupTag.ReplaceAllString(strings.TrimSpace(tag), "")
 	if tag == "" {
 		tag = "backup"
 	}
 	dst := filepath.Join(s.backupDir, fmt.Sprintf("mtt-%s-%s.db", tag, time.Now().Format("20060102-150405")))
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, 60*time.Second)
 	defer cancel()
 	out, err := s.BackupTo(ctx, dst)
 	if err != nil {

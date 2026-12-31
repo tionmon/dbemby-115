@@ -484,11 +484,11 @@ func (g *gatewayHandler) handleImage(w http.ResponseWriter, r *http.Request) {
 
 	srcQ := r.URL.Query()
 	signedOK := g.mod.verifyImageSig(kind, provider, id, srcQ.Get("exp"), srcQ.Get("sig"))
-	if !signedOK {
-		if authed, _ := g.mod.auth.IsAuthenticated(r); !authed && !isPrivateLANRequest(r) {
-			writeGatewayError(w, http.StatusUnauthorized, "Unauthorized")
-			return
-		}
+	authed, _ := g.mod.auth.IsAuthenticated(r)
+	lanOK := isPrivateLANRequest(r)
+	if !signedOK && !authed && !lanOK {
+		writeGatewayError(w, http.StatusUnauthorized, "Unauthorized")
+		return
 	}
 
 	switch kind {
@@ -502,12 +502,43 @@ func (g *gatewayHandler) handleImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Strictly allowlist caller query parameters; NEVER forward untrusted url or badge!
+	// Validate and normalize allowlisted image transform params so arbitrary
+	// strings or extreme floats cannot bust/flood the disk image cache.
 	q := url.Values{}
-	for _, k := range []string{"ratio", "pos", "auto", "quality", "fallback"} {
-		if v := strings.TrimSpace(srcQ.Get(k)); v != "" {
-			q.Set(k, v)
+	if v := strings.TrimSpace(srcQ.Get("ratio")); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && (f == -1 || (f >= 0.1 && f <= 4.0)) {
+			if f == -1 {
+				q.Set("ratio", "-1")
+			} else {
+				q.Set("ratio", strconv.FormatFloat(float64(int(f*100+0.5))/100.0, 'f', -1, 64))
+			}
 		}
+	}
+	if v := strings.TrimSpace(srcQ.Get("pos")); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 && f <= 1 {
+			q.Set("pos", strconv.FormatFloat(float64(int(f*100+0.5))/100.0, 'f', -1, 64))
+		}
+	}
+	if v := strings.ToLower(strings.TrimSpace(srcQ.Get("auto"))); v == "true" || v == "false" || v == "1" || v == "0" {
+		if v == "1" {
+			v = "true"
+		} else if v == "0" {
+			v = "false"
+		}
+		q.Set("auto", v)
+	}
+	if v := strings.TrimSpace(srcQ.Get("quality")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 10 && n <= 100 {
+			q.Set("quality", strconv.Itoa(n))
+		}
+	}
+	if v := strings.ToLower(strings.TrimSpace(srcQ.Get("fallback"))); v == "true" || v == "false" || v == "1" || v == "0" {
+		if v == "1" {
+			v = "true"
+		} else if v == "0" {
+			v = "false"
+		}
+		q.Set("fallback", v)
 	}
 
 	rt := g.mod.Settings()
@@ -594,7 +625,7 @@ func (g *gatewayHandler) handleTranslate(w http.ResponseWriter, r *http.Request)
 
 	translated, usedEngine, err := g.mod.mt.Translate(ctx, q, from, to, rt, false)
 	if err != nil {
-		writeGatewayError(w, http.StatusBadGateway, err.Error())
+		writeGatewayError(w, http.StatusBadGateway, SanitizeDiagnosticText(err.Error(), rt, g.mod.extraRedactSecrets...))
 		return
 	}
 	w.Header().Set("X-MTT-Translate-Engine", usedEngine)
@@ -611,14 +642,17 @@ func (g *gatewayHandler) handleTrailerStream(w http.ResponseWriter, r *http.Requ
 	num := strings.TrimSpace(r.PathValue("number"))
 	prov := strings.TrimSpace(r.URL.Query().Get("provider"))
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	mode := strings.TrimSpace(r.URL.Query().Get("mode"))
+	expStr := strings.TrimSpace(r.URL.Query().Get("exp"))
 	sig := strings.TrimSpace(r.URL.Query().Get("sig"))
 
 	authed, _ := g.mod.auth.IsAuthenticated(r)
-	if !authed && !g.mod.trailers.VerifyStream(num, prov, id, sig) {
+	sigOK, signedProxy := g.mod.trailers.VerifyStreamRequest(num, prov, id, mode, expStr, sig)
+	if !authed && !sigOK {
 		http.Error(w, "invalid trailer signature", http.StatusForbidden)
 		return
 	}
-	g.mod.trailers.ServeStream(w, r, num, g.mod.Settings().PublicBaseURL)
+	g.mod.trailers.serveStreamWithAuth(w, r, num, g.mod.Settings().PublicBaseURL, authed || signedProxy)
 }
 
 func (g *gatewayHandler) handleTrailerSegment(w http.ResponseWriter, r *http.Request) {

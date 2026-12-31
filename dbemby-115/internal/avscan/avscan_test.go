@@ -1595,3 +1595,36 @@ func TestIsPrivateOrReservedIPv6TransitionRanges(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildHTTPClientCheckRedirectBlocksPrivateHosts(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.BaseURL = "https://avscan.cc"
+
+	client, tr, err := buildHTTPClient(cfg, "")
+	if err != nil {
+		t.Fatalf("buildHTTPClient: %v", err)
+	}
+	defer tr.CloseIdleConnections()
+	if client.CheckRedirect == nil {
+		t.Fatal("expected CheckRedirect to be configured")
+	}
+
+	for _, bad := range []string{
+		"http://127.0.0.1/secret",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.5/internal",
+		"http://localhost:11513/admin",
+		"file:///etc/passwd",
+	} {
+		u, _ := url.Parse(bad)
+		err := client.CheckRedirect(&http.Request{URL: u}, []*http.Request{{}})
+		if !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("CheckRedirect(%q) = %v, want ErrSSRFBlocked", bad, err)
+		}
+	}
+
+	okURL, _ := url.Parse("https://cdn.avscan.cc/thumb/ok.webp")
+	if err := client.CheckRedirect(&http.Request{URL: okURL}, []*http.Request{{}}); err != nil {
+		t.Fatalf("CheckRedirect(public) unexpected error: %v", err)
+	}
+}

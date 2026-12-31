@@ -57,6 +57,18 @@ type embyMovieItem struct {
 	LocalTrailerCount int               `json:"LocalTrailerCount"`
 }
 
+type webhookJob struct {
+	itemID  string
+	readyAt time.Time
+}
+
+const (
+	maxRecentWebhookItems = 2048
+	webhookQueueCapacity  = 256
+	maxStillImageBytes    = 12 * 1024 * 1024
+	maxAvatarImageBytes   = 8 * 1024 * 1024
+)
+
 // MediaServerService integrates with Emby/Jellyfin for library inspection,
 // actor avatar backfill, HD backdrop still enrichment, Generate Trailers automation,
 // and debounced loop-safe webhook handling.
@@ -74,6 +86,8 @@ type MediaServerService struct {
 	recentItems       map[string]time.Time
 	trailerMu         sync.Mutex
 	enrichSem         chan struct{}
+	webhookCh         chan webhookJob
+	webhookStarted    bool
 	stopped           bool
 	stopCtx           context.Context
 	stopCancel        context.CancelFunc
@@ -105,6 +119,7 @@ func NewMediaServerService(mt *MetaTubeClient, getSettings func() *RuntimeSettin
 		onLog:               onLog,
 		recentItems:         make(map[string]time.Time),
 		enrichSem:           make(chan struct{}, 3),
+		webhookCh:           make(chan webhookJob, webhookQueueCapacity),
 		stopCtx:             ctx,
 		stopCancel:          cancel,
 		webhookInspectDelay: 3 * time.Second,
@@ -487,10 +502,10 @@ func (s *MediaServerService) BackfillMissingActorAvatars(ctx context.Context, li
 				res.Failures = append(res.Failures, cleanName+": download failed")
 				continue
 			}
-			rawImg, readErr := io.ReadAll(io.LimitReader(imgResp.Body, 8*1024*1024))
+			rawImg, readErr := io.ReadAll(io.LimitReader(imgResp.Body, maxAvatarImageBytes+1))
 			imgResp.Body.Close()
-			if readErr != nil {
-				res.Failures = append(res.Failures, cleanName+": read failed")
+			if readErr != nil || len(rawImg) == 0 || len(rawImg) > maxAvatarImageBytes {
+				res.Failures = append(res.Failures, cleanName+": read failed or image too large")
 				continue
 			}
 			if _, err := InspectImage(rawImg, 64, 64); err != nil {
@@ -691,6 +706,12 @@ func (s *MediaServerService) uploadStillsForEmbyItem(
 	if !force && len(it.BackdropImageTags) > 1 {
 		return 0, nil
 	}
+	select {
+	case s.enrichSem <- struct{}{}:
+		defer func() { <-s.enrichSem }()
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
 	rt := s.getSettings()
 	maxStills = effectiveMaxStills(maxStills, rt)
 
@@ -758,44 +779,6 @@ func (s *MediaServerService) uploadStillsForEmbyItem(
 		ct   string
 		sha  string
 	}
-	results := make([]*fetchedStill, len(candidates))
-	sem := make(chan struct{}, 4)
-	var wg sync.WaitGroup
-	for idx, rawURL := range candidates {
-		wg.Add(1)
-		go func(i int, u string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			imgReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-			if err != nil {
-				return
-			}
-			imgReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-			if referer != "" {
-				imgReq.Header.Set("Referer", referer)
-			}
-			imgResp, err := imgHC.Do(imgReq)
-			if err != nil || imgResp.StatusCode != http.StatusOK {
-				if imgResp != nil {
-					imgResp.Body.Close()
-				}
-				return
-			}
-			rawImg, _ := io.ReadAll(io.LimitReader(imgResp.Body, 12*1024*1024))
-			ct := imgResp.Header.Get("Content-Type")
-			imgResp.Body.Close()
-
-			meta, err := InspectImage(rawImg, 320, 180)
-			if err != nil {
-				return
-			}
-			ct = detectImageContentType(rawImg)
-			results[i] = &fetchedStill{data: rawImg, ct: ct, sha: meta.SHA256}
-		}(idx, rawURL)
-	}
-	wg.Wait()
-
 	seenSHA := make(map[string]bool)
 	uploaded := 0
 	nextIdx := 1
@@ -803,33 +786,82 @@ func (s *MediaServerService) uploadStillsForEmbyItem(
 		nextIdx = 0
 	}
 
-	for _, f := range results {
-		if uploaded >= maxStills {
+	// Process stills in small batches of 2 and release each image buffer immediately
+	// after upload so memory stays bounded even when upstream stills are multi-MB.
+	const batchSize = 2
+	for start := 0; start < len(candidates) && uploaded < maxStills; start += batchSize {
+		if ctx.Err() != nil {
 			break
 		}
-		if f == nil || seenSHA[f.sha] {
-			continue
+		end := start + batchSize
+		if end > len(candidates) {
+			end = len(candidates)
 		}
-		seenSHA[f.sha] = true
+		batch := candidates[start:end]
+		fetched := make([]*fetchedStill, len(batch))
+		var wg sync.WaitGroup
+		for idx, rawURL := range batch {
+			wg.Add(1)
+			go func(i int, u string) {
+				defer wg.Done()
+				imgReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+				if err != nil {
+					return
+				}
+				imgReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+				if referer != "" {
+					imgReq.Header.Set("Referer", referer)
+				}
+				imgResp, err := imgHC.Do(imgReq)
+				if err != nil || imgResp.StatusCode != http.StatusOK {
+					if imgResp != nil {
+						imgResp.Body.Close()
+					}
+					return
+				}
+				rawImg, readErr := io.ReadAll(io.LimitReader(imgResp.Body, maxStillImageBytes+1))
+				imgResp.Body.Close()
+				if readErr != nil || len(rawImg) == 0 || len(rawImg) > maxStillImageBytes {
+					return
+				}
 
-		b64 := base64.StdEncoding.EncodeToString(f.data)
-		upURL := fmt.Sprintf("%s/Items/%s/Images/Backdrop/%d", base, url.PathEscape(it.ID), nextIdx)
-		upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, upURL, strings.NewReader(b64))
-		if err != nil {
-			continue
+				meta, err := InspectImage(rawImg, 320, 180)
+				if err != nil {
+					return
+				}
+				ct := detectImageContentType(rawImg)
+				fetched[i] = &fetchedStill{data: rawImg, ct: ct, sha: meta.SHA256}
+			}(idx, rawURL)
 		}
-		upReq.Header.Set("Content-Type", f.ct)
-		setEmbyAuthHeader(upReq, key)
-		upResp, err := embyHC.Do(upReq)
-		if err != nil || upResp.StatusCode >= 400 {
-			if upResp != nil {
-				upResp.Body.Close()
+		wg.Wait()
+
+		for i, f := range fetched {
+			fetched[i] = nil
+			if uploaded >= maxStills || f == nil || seenSHA[f.sha] {
+				continue
 			}
-			continue
+			seenSHA[f.sha] = true
+
+			b64 := base64.StdEncoding.EncodeToString(f.data)
+			f.data = nil
+			upURL := fmt.Sprintf("%s/Items/%s/Images/Backdrop/%d", base, url.PathEscape(it.ID), nextIdx)
+			upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, upURL, strings.NewReader(b64))
+			if err != nil {
+				continue
+			}
+			upReq.Header.Set("Content-Type", f.ct)
+			setEmbyAuthHeader(upReq, key)
+			upResp, err := embyHC.Do(upReq)
+			if err != nil || upResp.StatusCode >= 400 {
+				if upResp != nil {
+					upResp.Body.Close()
+				}
+				continue
+			}
+			upResp.Body.Close()
+			uploaded++
+			nextIdx++
 		}
-		upResp.Body.Close()
-		uploaded++
-		nextIdx++
 	}
 	if uploaded > 0 {
 		s.invalidateSummaryCache()
@@ -1047,8 +1079,105 @@ func (s *MediaServerService) markItemRecent(itemID string) bool {
 	if prev, ok := s.recentItems[itemID]; ok && now.Sub(prev) < 5*time.Minute {
 		return true
 	}
+	if len(s.recentItems) >= maxRecentWebhookItems {
+		var oldestKey string
+		var oldestTS time.Time
+		for k, ts := range s.recentItems {
+			if oldestKey == "" || ts.Before(oldestTS) {
+				oldestKey = k
+				oldestTS = ts
+			}
+		}
+		if oldestKey != "" {
+			delete(s.recentItems, oldestKey)
+		}
+	}
 	s.recentItems[itemID] = now
 	return false
+}
+
+func (s *MediaServerService) enqueueWebhookItem(itemID string) {
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return
+	}
+	if !s.webhookStarted {
+		s.webhookStarted = true
+		const webhookWorkers = 3
+		for i := 0; i < webhookWorkers; i++ {
+			s.bgWg.Add(1)
+			go s.webhookWorker()
+		}
+	}
+	delay := s.webhookInspectDelay
+	s.mu.Unlock()
+
+	job := webhookJob{itemID: itemID}
+	if delay > 0 {
+		job.readyAt = time.Now().Add(delay)
+	}
+	select {
+	case s.webhookCh <- job:
+	default:
+		if s.onLog != nil {
+			s.onLog("warn", fmt.Sprintf("emby webhook queue full (cap=%d), dropping item %s", cap(s.webhookCh), itemID))
+		}
+	}
+}
+
+func (s *MediaServerService) webhookWorker() {
+	defer s.bgWg.Done()
+	for {
+		select {
+		case <-s.stopCtx.Done():
+			return
+		case job := <-s.webhookCh:
+			s.processWebhookJob(job)
+		}
+	}
+}
+
+func (s *MediaServerService) processWebhookJob(job webhookJob) {
+	defer func() {
+		if r := recover(); r != nil && s.onLog != nil {
+			s.onLog("error", fmt.Sprintf("emby webhook worker panic recovered: %v", r))
+		}
+	}()
+
+	if !job.readyAt.IsZero() {
+		if wait := time.Until(job.readyAt); wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-s.stopCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(s.stopCtx, 50*time.Second)
+	defer cancel()
+	rt := s.getSettings()
+	maxStills := effectiveMaxStills(0, rt)
+	it, err := s.fetchEmbyItem(ctx, job.itemID)
+	if err != nil {
+		if s.stopCtx.Err() != nil {
+			return
+		}
+		_, _ = s.EnrichItemStills(ctx, job.itemID, maxStills, false)
+		s.scheduleTrailerPipeline()
+		return
+	}
+	if len(it.BackdropImageTags) <= 1 {
+		if base, key, cErr := requireServerConfig(rt); cErr == nil {
+			_, _ = s.uploadStillsForEmbyItem(ctx, s.getEmbyClient(), base, key, *it, maxStills, false)
+		}
+	}
+	if it.LocalTrailerCount == 0 && getProviderID(it.ProviderIds, "TrailerUrl") != "" {
+		s.scheduleTrailerPipeline()
+	}
 }
 
 // HandleWebhook processes Emby/Jellyfin incoming Webhook notifications (e.g. library.new).
@@ -1091,61 +1220,13 @@ func (s *MediaServerService) HandleWebhook(body []byte) (event string, itemName 
 
 		s.mu.Lock()
 		stopped := s.stopped
-		if !stopped && itemID != "" {
-			s.bgWg.Add(1)
-		}
 		s.mu.Unlock()
 		if stopped {
 			return event, itemName
 		}
 
 		if itemID != "" {
-			go func(id string) {
-				defer s.bgWg.Done()
-				defer func() {
-					if r := recover(); r != nil && s.onLog != nil {
-						s.onLog("error", fmt.Sprintf("emby webhook worker panic recovered: %v", r))
-					}
-				}()
-
-				delay := s.webhookInspectDelay
-				if delay > 0 {
-					select {
-					case <-s.stopCtx.Done():
-						return
-					case <-time.After(delay):
-					}
-				}
-
-				select {
-				case s.enrichSem <- struct{}{}:
-					defer func() { <-s.enrichSem }()
-				case <-s.stopCtx.Done():
-					return
-				}
-
-				ctx, cancel := context.WithTimeout(s.stopCtx, 50*time.Second)
-				defer cancel()
-				rt := s.getSettings()
-				maxStills := effectiveMaxStills(0, rt)
-				it, err := s.fetchEmbyItem(ctx, id)
-				if err != nil {
-					if s.stopCtx.Err() != nil {
-						return
-					}
-					_, _ = s.EnrichItemStills(ctx, id, maxStills, false)
-					s.scheduleTrailerPipeline()
-					return
-				}
-				if len(it.BackdropImageTags) <= 1 {
-					if base, key, cErr := requireServerConfig(rt); cErr == nil {
-						_, _ = s.uploadStillsForEmbyItem(ctx, s.getEmbyClient(), base, key, *it, maxStills, false)
-					}
-				}
-				if it.LocalTrailerCount == 0 && getProviderID(it.ProviderIds, "TrailerUrl") != "" {
-					s.scheduleTrailerPipeline()
-				}
-			}(itemID)
+			s.enqueueWebhookItem(itemID)
 		} else {
 			s.scheduleTrailerPipeline()
 		}

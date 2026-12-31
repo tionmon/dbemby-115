@@ -12,6 +12,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -149,6 +150,14 @@ type ResilienceManager struct {
 	maxDiskAge    time.Duration
 	diskWrites    atomic.Int64
 	diskPruneBusy atomic.Bool
+	pruneWg       sync.WaitGroup
+}
+
+// Wait blocks until any in-flight background disk cache pruning finishes.
+func (rm *ResilienceManager) Wait() {
+	if rm != nil {
+		rm.pruneWg.Wait()
+	}
 }
 
 func NewResilienceManager(cacheRoot string) *ResilienceManager {
@@ -416,7 +425,9 @@ func (rm *ResilienceManager) SetImageDisk(key string, data []byte) {
 
 	if rm.diskWrites.Add(1)%64 == 0 {
 		if rm.diskPruneBusy.CompareAndSwap(false, true) {
+			rm.pruneWg.Add(1)
 			go func() {
+				defer rm.pruneWg.Done()
 				defer rm.diskPruneBusy.Store(false)
 				rm.PruneDiskImages()
 			}()
@@ -565,18 +576,34 @@ type MetaTubeClient struct {
 	store           *Store
 	resilience      *ResilienceManager
 	sf              singleflight.Group
+	stopCtx         context.Context
+	stopCancel      context.CancelFunc
 
 	circuitMu        sync.RWMutex
 	circuitOpenUntil time.Time
 }
 
 func NewMetaTubeClient(baseURL, token, proxyURL string, store *Store, rm *ResilienceManager) *MetaTubeClient {
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	c := &MetaTubeClient{
 		store:      store,
 		resilience: rm,
+		stopCtx:    stopCtx,
+		stopCancel: stopCancel,
 	}
 	c.Reconfigure(baseURL, token, proxyURL)
 	return c
+}
+
+// Close cancels in-flight singleflight upstream calls and closes idle connections.
+func (c *MetaTubeClient) Close() {
+	if c == nil {
+		return
+	}
+	if c.stopCancel != nil {
+		c.stopCancel()
+	}
+	c.CloseIdleConnections()
 }
 
 func (c *MetaTubeClient) Reconfigure(baseURL, token, proxyURL string) {
@@ -590,9 +617,10 @@ func (c *MetaTubeClient) Reconfigure(baseURL, token, proxyURL string) {
 		oldTr = c.translateClient
 		c.proxyURL = nextProxy
 		baseTr := NewHTTPTransport(c.proxyURL)
+		// Let per-request context timeouts (15s-45s) govern scrape/metadata header wait cleanly
+		// instead of prematurely aborting slow multi-provider scrapes at 20s.
+		baseTr.ResponseHeaderTimeout = 0
 		trClone := baseTr.Clone()
-		// Allow long-running LLM translation calls to honor TranslateTimeoutSec (up to 180s)
-		// without tripping the 20s ResponseHeaderTimeout used for metadata/health calls.
 		trClone.ResponseHeaderTimeout = 0
 		c.httpClient = &http.Client{Transport: baseTr}
 		c.translateClient = &http.Client{Transport: trClone}
@@ -646,8 +674,15 @@ func (c *MetaTubeClient) resetCircuit() {
 }
 
 func (c *MetaTubeClient) doSingleflight(ctx context.Context, key string, fn func(context.Context) (any, error)) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	baseCtx := c.stopCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	ch := c.sf.DoChan(key, func() (any, error) {
-		return fn(context.WithoutCancel(ctx))
+		return fn(baseCtx)
 	})
 	select {
 	case <-ctx.Done():
@@ -655,6 +690,46 @@ func (c *MetaTubeClient) doSingleflight(ctx context.Context, key string, fn func
 	case res := <-ch:
 		return res.Val, res.Err
 	}
+}
+
+func sanitizeClientError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.URL != "" {
+		if pu, pErr := url.Parse(ue.URL); pErr == nil && pu.RawQuery != "" {
+			pu.RawQuery = ""
+			return &url.Error{Op: ue.Op, URL: pu.String(), Err: ue.Err}
+		}
+	}
+	return err
+}
+
+func isDialReachabilityError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		var opErr *net.OpError
+		if errors.As(err, &opErr) && opErr.Op == "dial" {
+			return true
+		}
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "connection refused") ||
+		strings.Contains(low, "no such host") ||
+		strings.Contains(low, "network is unreachable")
 }
 
 func (c *MetaTubeClient) BaseURL() string {
@@ -710,12 +785,12 @@ func (c *MetaTubeClient) doRequest(ctx context.Context, scope, method, pathAndQu
 	resp, err := hc.Do(req)
 	if err != nil {
 		cancel()
-		// Open reachability circuit breaker on dial/refused/timeout/transport errors,
-		// but NOT when the caller explicitly cancelled the parent context.
-		if !errors.Is(ctx.Err(), context.Canceled) {
+		// Open global MetaTube reachability circuit breaker ONLY on genuine dial/refused/DNS failures
+		// (never on external translation API timeouts or caller ctx cancel/deadline).
+		if scope != "translations" && !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(ctx.Err(), context.DeadlineExceeded) && isDialReachabilityError(err) {
 			c.openCircuit()
 		}
-		return nil, func() {}, err
+		return nil, func() {}, sanitizeClientError(err)
 	}
 	c.resetCircuit()
 	if resp.StatusCode == http.StatusTooManyRequests {
@@ -1139,12 +1214,16 @@ func (c *MetaTubeClient) ProxyHandler(stripPrefix string) http.HandlerFunc {
 		}
 
 		isImage := strings.HasPrefix(relPath, "/v1/images/")
-		if isImage && r.Method == http.MethodGet {
+		if isImage && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 			if cached, ok := c.resilience.GetImageDisk(pathAndQuery); ok && detectImageMagic(cached) != "" {
 				w.Header().Set("Content-Type", detectImageContentType(cached))
+				w.Header().Set("Content-Length", strconv.Itoa(len(cached)))
 				w.Header().Set("X-MTT-Cache", "HIT")
 				w.Header().Set("Cache-Control", "public, max-age=86400")
-				_, _ = w.Write(cached)
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write(cached)
+				}
 				return
 			}
 
@@ -1191,6 +1270,7 @@ func (c *MetaTubeClient) ProxyHandler(stripPrefix string) http.HandlerFunc {
 				return
 			}
 			w.Header().Set("Content-Type", res.contentType)
+			w.Header().Set("Content-Length", strconv.Itoa(len(res.data)))
 			if res.cacheControl != "" {
 				w.Header().Set("Cache-Control", res.cacheControl)
 			}
@@ -1202,7 +1282,9 @@ func (c *MetaTubeClient) ProxyHandler(stripPrefix string) http.HandlerFunc {
 			}
 			w.Header().Set("X-MTT-Cache", "MISS")
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(res.data)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(res.data)
+			}
 			return
 		}
 

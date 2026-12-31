@@ -244,8 +244,32 @@ func TestServer_IntegratedAVScanAndMTTLiteRoutes(t *testing.T) {
 	if trBody["cacheHit"] != "mtt-fallback" || trBody["rawUrl"] == "" || trBody["url"] == "" {
 		t.Fatalf("expected mtt-fallback trailer payload, got %+v", trBody)
 	}
-	if uStr, _ := trBody["url"].(string); trBody["proxiedVideo"] == true && !strings.Contains(uStr, "mode=proxy") {
-		t.Fatalf("expected &mode=proxy on proxied MTT fallback URL, got %q", uStr)
+	if uStr, _ := trBody["url"].(string); trBody["proxiedVideo"] == true {
+		if !strings.Contains(uStr, "mode=proxy") || !strings.Contains(uStr, "exp=") {
+			t.Fatalf("expected expiring signed &mode=proxy on proxied MTT fallback URL, got %q", uStr)
+		}
+		// Even with TrailerProxyMode=false, the expiring signed proxy URL works behind a reverse proxy!
+		rtNoProxy := srv.MTTLite().Settings()
+		rtNoProxy.TrailerProxyMode = false
+		if err := srv.MTTLite().UpdateSettings(rtNoProxy); err != nil {
+			t.Fatalf("UpdateSettings: %v", err)
+		}
+		idxPath := strings.Index(uStr, "/mtt/")
+		if idxPath < 0 {
+			t.Fatalf("expected /mtt/ path in %q", uStr)
+		}
+		playReq := httptest.NewRequest(http.MethodGet, uStr[idxPath:], nil)
+		playReq.RemoteAddr = "127.0.0.1:54321"
+		playReq.Header.Set("X-Forwarded-For", "8.8.8.8")
+		playReq.Header.Set("Range", "bytes=0-15")
+		playRec := httptest.NewRecorder()
+		h.ServeHTTP(playRec, playReq)
+		if playRec.Code != http.StatusPartialContent {
+			t.Fatalf("expected 206 playing signed expiring proxy trailer with TrailerProxyMode=false, got %d %s", playRec.Code, playRec.Body.String())
+		}
+		if playRec.Header().Get("X-Content-Type-Options") != "nosniff" || playRec.Header().Get("Content-Security-Policy") != "sandbox" {
+			t.Fatalf("expected nosniff + sandbox CSP headers on proxied trailer, got %v", playRec.Header())
+		}
 	}
 
 	// 7. Admin UI serves both AVScan and MTT sections (renamed to MTT).

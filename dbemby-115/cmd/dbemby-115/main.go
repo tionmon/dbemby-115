@@ -91,11 +91,13 @@ func main() {
 	log.Printf("Admin console: http://%s/admin | Userscript: http://%s/javdb-helper.user.js | MTT subpath: http://%s/mtt | AVScan API: http://%s/api/avscan/stats", addr, addr, addr, addr)
 
 	var gwDone <-chan struct{}
+	var gwServer *http.Server
 	if cfg.MTTListen != "" && srv.MTTLite() != nil {
 		gwSrv, doneCh, err := srv.MTTLite().StartGatewayServerWithWait(rootCtx, cfg.MTTListen)
 		if err != nil {
 			log.Fatalf("start mtt gateway on %s failed: %v", cfg.MTTListen, err)
 		}
+		gwServer = gwSrv
 		gwDone = doneCh
 		log.Printf("MTT dedicated gateway listening on http://%s", gwSrv.Addr)
 	}
@@ -109,11 +111,16 @@ func main() {
 		srv.BeginShutdown()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = httpServer.Shutdown(shutdownCtx)
+		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+			_ = httpServer.Close()
+		}
 		if gwDone != nil {
 			select {
 			case <-gwDone:
 			case <-time.After(11 * time.Second):
+				if gwServer != nil {
+					_ = gwServer.Close()
+				}
 			}
 		}
 	}()

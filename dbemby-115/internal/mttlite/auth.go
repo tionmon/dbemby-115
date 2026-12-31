@@ -161,6 +161,9 @@ func (a *AuthManager) Setup(username, password string) (string, error) {
 	if len(username) < 2 || len(password) < 6 {
 		return "", errors.New("用户名至少 2 位，密码至少 6 位")
 	}
+	if strings.Contains(username, "|") {
+		return "", errors.New("用户名不能包含字符 '|'")
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.state != nil && a.state.Username != "" && a.state.PasswordHash != "" {
@@ -359,7 +362,7 @@ func (a *AuthManager) IsAuthenticated(r *http.Request) (bool, string) {
 		return false, ""
 	}
 	expected := a.sign(user + "|" + expStr)
-	if !hmac.Equal([]byte(expected), []byte(sig)) {
+	if expected == "" || !hmac.Equal([]byte(expected), []byte(sig)) {
 		return false, ""
 	}
 	return true, user
@@ -423,6 +426,9 @@ func isPrivateLANRequest(r *http.Request) bool {
 }
 
 func (a *AuthManager) sign(payload string) string {
+	if a == nil || a.hmacSecret == "" {
+		return ""
+	}
 	mac := hmac.New(sha256.New, []byte(a.hmacSecret))
 	mac.Write([]byte("session|" + payload))
 	return hex.EncodeToString(mac.Sum(nil))

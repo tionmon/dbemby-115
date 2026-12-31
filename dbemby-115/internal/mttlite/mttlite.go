@@ -150,7 +150,7 @@ func (m *Module) runMaintenance(ctx context.Context, backupDir string) {
 			return
 		case <-ticker.C:
 			if backupDir != "" && m.store.OwnsDB() {
-				if p, err := m.store.BackupNow("daily", m.Settings().BackupRetentionCount); err == nil {
+				if p, err := m.store.BackupNowContext(ctx, "daily", m.Settings().BackupRetentionCount); err == nil {
 					m.store.AddEventLog("db", "info", "scheduled backup created: "+filepath.Base(p), nil)
 				}
 			}
@@ -214,6 +214,9 @@ func (m *Module) updateSettingsLocked(next *RuntimeSettings) error {
 
 	m.mt.Reconfigure(cp.MetaTubeURL, cp.MetaTubeToken, cp.ProxyURL)
 	m.trailers.ApplySettings(cp)
+	if m.ms != nil {
+		m.ms.invalidateSummaryCache()
+	}
 	m.store.AddEventLog("settings", "info", "runtime settings updated (lite)", nil)
 	return nil
 }
@@ -317,7 +320,9 @@ func (m *Module) StartGatewayServerWithWait(ctx context.Context, addr string) (*
 			case <-ctx.Done():
 				shCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				_ = srv.Shutdown(shCtx)
+				if err := srv.Shutdown(shCtx); err != nil {
+					_ = srv.Close()
+				}
 				<-serveDone
 			case <-serveDone:
 			}
@@ -340,6 +345,15 @@ func (m *Module) Close() error {
 		}
 		if m.ms != nil {
 			m.ms.Stop()
+		}
+		if m.mt != nil {
+			m.mt.Close()
+		}
+		if m.trailers != nil {
+			m.trailers.CloseIdleConnections()
+		}
+		if m.resilience != nil {
+			m.resilience.Wait()
 		}
 		if m.mockMT != nil {
 			m.mockMT.Close()

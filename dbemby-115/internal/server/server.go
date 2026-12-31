@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,6 +59,7 @@ type Server struct {
 	translator *translate.Translator
 	avscan     *avscan.Service
 	mttlite    *mttlite.Module
+	mttTempDir string
 	queue      *push.Queue
 	apiToken   string
 	mux        *http.ServeMux
@@ -136,7 +138,7 @@ func New(cfg config.Config, client drive.DriveClient, store *media.Store, resolv
 	})
 
 	avSvc := initAVScan(store)
-	mttMod := initMTTLite(cfg, store, token)
+	mttMod, mttTmpDir := initMTTLite(cfg, store, token)
 
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	s := &Server{
@@ -154,6 +156,7 @@ func New(cfg config.Config, client drive.DriveClient, store *media.Store, resolv
 		translator:     trans,
 		avscan:         avSvc,
 		mttlite:        mttMod,
+		mttTempDir:     mttTmpDir,
 		queue:          queue,
 		apiToken:       token,
 		mux:            http.NewServeMux(),
@@ -198,6 +201,9 @@ func (s *Server) Close() {
 	}
 	if s.mttlite != nil {
 		_ = s.mttlite.Close()
+	}
+	if s.mttTempDir != "" {
+		_ = os.RemoveAll(s.mttTempDir)
 	}
 }
 
@@ -379,6 +385,11 @@ type bufferedGzipResponseWriter struct {
 	buf    bytes.Buffer
 }
 
+// Unwrap exposes the underlying ResponseWriter so http.NewResponseController (SetReadDeadline/SetWriteDeadline) works seamlessly.
+func (g *bufferedGzipResponseWriter) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
+}
+
 func (g *bufferedGzipResponseWriter) WriteHeader(code int) {
 	if g.status == 0 {
 		g.status = code
@@ -466,6 +477,11 @@ func (s *Server) Handler() http.Handler {
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
+		}
+		// Restore default 30s body read deadline on standard mutating APIs (streaming uploads like /api/avscan/search override it via ResponseController).
+		if (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete) && r.URL.Path != "/api/avscan/search" {
+			rc := http.NewResponseController(w)
+			_ = rc.SetReadDeadline(time.Now().Add(30 * time.Second))
 		}
 		if shouldSkipDynamicGzip(r) {
 			s.mux.ServeHTTP(w, r)

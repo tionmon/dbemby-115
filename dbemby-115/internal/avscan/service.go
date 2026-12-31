@@ -460,12 +460,12 @@ func (s *Service) Search(ctx context.Context, rawImage []byte, filename string, 
 		compress = *opts.Compress
 	}
 
-	runUpstream := func() (cachedSearchEntry, error) {
+	runUpstream := func(parentCtx context.Context) (cachedSearchEntry, error) {
 		if rlErr := s.checkCooldown(); rlErr != nil {
 			return cachedSearchEntry{}, rlErr
 		}
 		timeout := time.Duration(cfg.TimeoutSec) * time.Second
-		workCtx, cancel := context.WithTimeout(s.baseCtx, timeout)
+		workCtx, cancel := context.WithTimeout(parentCtx, timeout)
 		defer cancel()
 
 		prepared, err := s.prepareImageBounded(workCtx, rawImage, filename, PrepareOptions{
@@ -503,27 +503,20 @@ func (s *Service) Search(ctx context.Context, rawImage []byte, filename string, 
 
 	var entry cachedSearchEntry
 	if opts.Force {
-		type directResult struct {
-			entry cachedSearchEntry
-			err   error
+		// Force search is exclusive to this caller: bind directly to caller ctx (and baseCtx shutdown)
+		// so cancelling immediately frees the decode semaphore and aborts the upload.
+		forceCtx, forceCancel := context.WithCancel(ctx)
+		stopWatch := context.AfterFunc(s.baseCtx, forceCancel)
+		e, eErr := runUpstream(forceCtx)
+		stopWatch()
+		forceCancel()
+		if eErr != nil {
+			return SearchResponse{}, eErr
 		}
-		done := make(chan directResult, 1)
-		go func() {
-			e, eErr := runUpstream()
-			done <- directResult{entry: e, err: eErr}
-		}()
-		select {
-		case <-ctx.Done():
-			return SearchResponse{}, ctx.Err()
-		case r := <-done:
-			if r.err != nil {
-				return SearchResponse{}, r.err
-			}
-			entry = r.entry
-		}
+		entry = e
 	} else {
 		ch := s.searchGroup.DoChan(shaHex, func() (any, error) {
-			return runUpstream()
+			return runUpstream(s.baseCtx)
 		})
 		select {
 		case <-ctx.Done():
@@ -1489,6 +1482,11 @@ func buildHTTPClient(cfg Config, proxyOverride string) (*http.Client, *http.Tran
 		}
 	}
 
+	baseIsPublic := true
+	if bu, bErr := url.Parse(strings.TrimSpace(cfg.BaseURL)); bErr == nil && IsInternalHost(bu.Hostname()) {
+		baseIsPublic = false
+	}
+
 	timeout := time.Duration(cfg.TimeoutSec) * time.Second
 	if timeout <= 0 {
 		timeout = time.Duration(DefaultTimeoutSec) * time.Second
@@ -1496,6 +1494,28 @@ func buildHTTPClient(cfg Config, proxyOverride string) (*http.Client, *http.Tran
 	client := &http.Client{
 		Transport: tr,
 		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			if req.URL == nil {
+				return &ValidationError{Cause: ErrSSRFBlocked, Message: "invalid redirect url"}
+			}
+			sch := strings.ToLower(req.URL.Scheme)
+			if sch != "http" && sch != "https" {
+				return &ValidationError{Cause: ErrSSRFBlocked, Message: "blocked redirect scheme: " + sch}
+			}
+			if baseIsPublic {
+				h := req.URL.Hostname()
+				if IsInternalHost(h) {
+					return &ValidationError{Cause: ErrSSRFBlocked, Message: "blocked redirect to internal host: " + h}
+				}
+				if ip := net.ParseIP(h); ip != nil && isPrivateOrReservedIP(ip) {
+					return &ValidationError{Cause: ErrSSRFBlocked, Message: "blocked redirect to private ip"}
+				}
+			}
+			return nil
+		},
 	}
 	return client, tr, nil
 }

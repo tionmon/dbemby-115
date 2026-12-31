@@ -52,7 +52,7 @@ func (s *Server) handleTrailerResolve(w http.ResponseWriter, r *http.Request) {
 						!strings.HasPrefix(strings.ToLower(rawURL), "https://") ||
 						requiresReferer
 					if needProxy {
-						playURL = s.mttlite.Trailers().BuildDynamicSTRMURL(base+"/mtt", norm, cand.Provider, cand.ID) + "&mode=proxy"
+						playURL = s.mttlite.Trailers().BuildExpiringSTRMURL(base+"/mtt", norm, cand.Provider, cand.ID, true, 2*time.Hour)
 						proxied = true
 					}
 					elapsed := time.Since(started).Milliseconds()

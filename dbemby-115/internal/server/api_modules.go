@@ -94,10 +94,12 @@ func parseEnvBool(key string) bool {
 	}
 }
 
-func initMTTLite(cfg config.Config, store *media.Store, apiToken string) *mttlite.Module {
+func initMTTLite(cfg config.Config, store *media.Store, apiToken string) (*mttlite.Module, string) {
 	boot := mttlite.DefaultBootstrap()
 
-	if v := strings.TrimSpace(os.Getenv("MTT_LISTEN")); v != "" {
+	if v := strings.TrimSpace(cfg.MTTListen); v != "" {
+		boot.ListenAddr = v
+	} else if v := strings.TrimSpace(os.Getenv("MTT_LISTEN")); v != "" {
 		boot.ListenAddr = v
 	}
 	if v := strings.TrimSpace(os.Getenv("MTT_WEBUI_LISTEN")); v != "" {
@@ -120,6 +122,7 @@ func initMTTLite(cfg config.Config, store *media.Store, apiToken string) *mttlit
 	}
 
 	useSharedDB := false
+	createdTempDir := ""
 	if v := strings.TrimSpace(os.Getenv("MTT_DATA_DIR")); v != "" {
 		boot.DataDir = v
 	} else {
@@ -131,6 +134,7 @@ func initMTTLite(cfg config.Config, store *media.Store, apiToken string) *mttlit
 		default:
 			if tmpDir, err := os.MkdirTemp("", "dbemby-mttlite-mem-*"); err == nil {
 				boot.DataDir = tmpDir
+				createdTempDir = tmpDir
 			} else {
 				boot.DataDir = filepath.Join(os.TempDir(), "dbemby-mttlite-mem")
 			}
@@ -201,9 +205,12 @@ func initMTTLite(cfg config.Config, store *media.Store, apiToken string) *mttlit
 	mod, err := mttlite.New(opts)
 	if err != nil {
 		log.Printf("WARN init mttlite failed: %v", err)
-		return nil
+		if createdTempDir != "" {
+			_ = os.RemoveAll(createdTempDir)
+		}
+		return nil, ""
 	}
-	return mod
+	return mod, createdTempDir
 }
 
 func (s *Server) registerModuleRoutes() {

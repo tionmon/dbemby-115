@@ -279,8 +279,19 @@ func (m *Module) handleTestMetaTube(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	proxyURL := rt.ProxyURL
+	if strings.TrimSpace(body.ProxyURL) != "" {
+		proxyURL = resolveProxyURLUpdate(&body.ProxyURL, rt.ProxyURL)
+	}
+	if err := validateProxyURL(proxyURL); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	var tok string
-	if !sameEndpointHost(rt.MetaTubeURL, targetURL, "") {
+	proxyChanged := !sameEndpointHost(rt.ProxyURL, proxyURL, "")
+	plainExternalTarget := isPlainExternalHTTPURL(targetURL)
+	if !sameEndpointHost(rt.MetaTubeURL, targetURL, "") || (proxyChanged && plainExternalTarget) {
 		if isMaskOrEmpty(&body.Token, rt.MetaTubeToken) {
 			tok = ""
 		} else {
@@ -292,15 +303,6 @@ func (m *Module) handleTestMetaTube(w http.ResponseWriter, r *http.Request) {
 		} else {
 			tok = strings.TrimSpace(body.Token)
 		}
-	}
-
-	proxyURL := rt.ProxyURL
-	if strings.TrimSpace(body.ProxyURL) != "" {
-		proxyURL = resolveProxyURLUpdate(&body.ProxyURL, rt.ProxyURL)
-	}
-	if err := validateProxyURL(proxyURL); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
 	}
 
 	tmpClient := NewMetaTubeClient(targetURL, tok, proxyURL, nil, NewResilienceManager(""))
@@ -438,11 +440,11 @@ func (m *Module) handleTestTranslate(w http.ResponseWriter, r *http.Request) {
 
 	// Use nil store + ephemeral resilience manager so test translation never pollutes live cache/backoffs.
 	tmpClient := NewMetaTubeClient(rt.MetaTubeURL, rt.MetaTubeToken, rt.ProxyURL, nil, NewResilienceManager(""))
-	defer tmpClient.CloseIdleConnections()
+	defer tmpClient.Close()
 	start := time.Now()
 	translated, engine, err := tmpClient.Translate(ctx, sample, from, to, rt, true)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeError(w, http.StatusBadGateway, SanitizeDiagnosticText(err.Error(), rt, m.extraRedactSecrets...))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -614,9 +616,13 @@ func (m *Module) handleClearCacheDomain(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "domain": dom, "cleared": cleared})
 }
 
-func (m *Module) handleDBBackup(w http.ResponseWriter, _ *http.Request) {
+func (m *Module) handleDBBackup(w http.ResponseWriter, r *http.Request) {
+	if !m.store.OwnsDB() {
+		writeError(w, http.StatusBadRequest, "共享数据库模式下不支持独立备份 mtt.db")
+		return
+	}
 	rt := m.Settings()
-	p, err := m.store.BackupNow("manual", rt.BackupRetentionCount)
+	p, err := m.store.BackupNowContext(r.Context(), "manual", rt.BackupRetentionCount)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

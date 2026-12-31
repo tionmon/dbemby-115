@@ -347,3 +347,104 @@ func TestTrailerSSRFRejectionClientCancelAndResolveBestMP4Options(t *testing.T) 
 		t.Fatal("expected ResolveBestMP4WithOptions to also populate ServeStream winner key")
 	}
 }
+
+func TestTrailerXSSModeProxyAndExpiringSignature(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := OpenStore(filepath.Join(tmp, "mtt.db"), filepath.Join(tmp, "bak"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	mock := NewMockMetaTubeServer("tok-xss")
+	defer mock.Close()
+
+	htmlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<html><script>alert(1)</script></html>"))
+	}))
+	defer htmlSrv.Close()
+
+	mock.mu.Lock()
+	mock.movies["FANZA:xss00001"] = MovieInfo{
+		ID:              "xss00001",
+		Number:          "XSS-001",
+		Provider:        "FANZA",
+		PreviewVideoURL: htmlSrv.URL + "/evil.mp4",
+	}
+	mock.mu.Unlock()
+
+	rt := DefaultRuntimeSettings(DefaultBootstrap())
+	rt.MetaTubeURL = mock.URL()
+	rt.MetaTubeToken = "tok-xss"
+	rt.TrailerProxyMode = true
+
+	rm := NewResilienceManager(filepath.Join(tmp, "cache"))
+	client := NewMetaTubeClient(rt.MetaTubeURL, rt.MetaTubeToken, "", store, rm)
+	defer client.Close()
+	svc := NewTrailerService(client, "test-secret-xyz", rt)
+	svc.SetAllowPrivateMediaForTest(true)
+	defer svc.CloseIdleConnections()
+
+	// 1. Valid MP4 stream sets nosniff + CSP: sandbox
+	okRec := httptest.NewRecorder()
+	okReq := httptest.NewRequest(http.MethodGet, "/api/v1/trailers/stream/SSIS-001?provider=FANZA&id=ssis00001", nil)
+	okReq.Header.Set("Range", "bytes=0-15")
+	svc.ServeStream(okRec, okReq, "SSIS-001", "http://mtt:9300")
+	if okRec.Code != http.StatusPartialContent {
+		t.Fatalf("expected 206, got %d", okRec.Code)
+	}
+	if okRec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing nosniff header: %q", okRec.Header().Get("X-Content-Type-Options"))
+	}
+	if okRec.Header().Get("Content-Security-Policy") != "sandbox" {
+		t.Fatalf("missing CSP sandbox header: %q", okRec.Header().Get("Content-Security-Policy"))
+	}
+
+	// 2. Upstream text/html payload MUST be rejected with 502 (never proxied as HTML)
+	xssRec := httptest.NewRecorder()
+	xssReq := httptest.NewRequest(http.MethodGet, "/api/v1/trailers/stream/XSS-001?provider=FANZA&id=xss00001", nil)
+	svc.ServeStream(xssRec, xssReq, "XSS-001", "http://mtt:9300")
+	if xssRec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 rejecting text/html stream, got %d ct=%q body=%q", xssRec.Code, xssRec.Header().Get("Content-Type"), xssRec.Body.String())
+	}
+
+	// 3. When TrailerProxyMode is false, unsigned ?mode=proxy MUST return 403 Forbidden
+	rtNoProxy := rt.Clone()
+	rtNoProxy.TrailerProxyMode = false
+	svc.ApplySettings(rtNoProxy)
+
+	forbidRec := httptest.NewRecorder()
+	forbidReq := httptest.NewRequest(http.MethodGet, "/api/v1/trailers/stream/SSIS-001?provider=FANZA&id=ssis00001&mode=proxy", nil)
+	svc.ServeStream(forbidRec, forbidReq, "SSIS-001", "http://mtt:9300")
+	if forbidRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unauthorized ?mode=proxy when TrailerProxyMode=false, got %d", forbidRec.Code)
+	}
+
+	// 4. Expiring signed proxy URL authorizes mode=proxy cleanly, rejects tampered mode & expired exp
+	signedURL := svc.BuildExpiringSTRMURL("http://mtt:9300", "SSIS-001", "FANZA", "ssis00001", true, time.Hour)
+	u, err := url.Parse(signedURL)
+	if err != nil {
+		t.Fatalf("parse signedURL: %v", err)
+	}
+	q := u.Query()
+	valid, signedProxy := svc.VerifyStreamRequest("SSIS-001", q.Get("provider"), q.Get("id"), q.Get("mode"), q.Get("exp"), q.Get("sig"))
+	if !valid || !signedProxy {
+		t.Fatalf("expected valid=true signedProxy=true for expiring proxy URL, got valid=%v signedProxy=%v", valid, signedProxy)
+	}
+	if v2, _ := svc.VerifyStreamRequest("SSIS-001", q.Get("provider"), q.Get("id"), "redirect", q.Get("exp"), q.Get("sig")); v2 {
+		t.Fatal("tampered mode must fail VerifyStreamRequest")
+	}
+	expPast := strconv.FormatInt(time.Now().Add(-time.Minute).Unix(), 10)
+	sigPast := svc.SignStreamWithOptions("SSIS-001", "FANZA", "ssis00001", "proxy", time.Now().Add(-time.Minute).Unix())
+	if v3, _ := svc.VerifyStreamRequest("SSIS-001", "FANZA", "ssis00001", "proxy", expPast, sigPast); v3 {
+		t.Fatal("expired stream URL must fail VerifyStreamRequest")
+	}
+
+	// 5. Empty HMAC secret fails closed
+	emptySvc := NewTrailerService(client, "", rt)
+	defer emptySvc.CloseIdleConnections()
+	if emptySvc.Sign("abc") != "" || emptySvc.Verify("abc", "") || emptySvc.VerifyStream("SSIS-001", "", "", "") {
+		t.Fatal("empty HMAC secret must fail closed")
+	}
+}

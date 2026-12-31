@@ -341,12 +341,13 @@ func TestSharedDBModeStandaloneBackupAndGracefulGatewayServer(t *testing.T) {
 		t.Fatalf("AdminHandler /api/v1/cleaner/test failed: %d %s", cleanRec.Code, cleanRec.Body.String())
 	}
 
+	// Shared-DB mode MUST reject independent VACUUM INTO backup so host tables (e.g. 115 cookies) are not duplicated.
 	bakReq := httptest.NewRequest(http.MethodPost, "/api/v1/db/backup", nil)
 	bakReq.Header.Set("X-API-Key", "mtt_standalone_key")
 	bakRec := httptest.NewRecorder()
 	ui.ServeHTTP(bakRec, bakReq)
-	if bakRec.Code != http.StatusOK || !strings.Contains(bakRec.Body.String(), `"path"`) {
-		t.Fatalf("AdminHandler /api/v1/db/backup failed: %d %s", bakRec.Code, bakRec.Body.String())
+	if bakRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on /api/v1/db/backup in shared-DB mode, got %d %s", bakRec.Code, bakRec.Body.String())
 	}
 
 	// Closing sharedMod MUST NOT close the injected external extDB!
@@ -994,5 +995,107 @@ func TestSecurityHardeningAuthForwardHeadersHostChangeSecretsImagesTranslateAndW
 	}
 	if !hit429 {
 		t.Fatal("expected 429 Too Many Requests after rapid login flood")
+	}
+}
+
+func TestHardeningRegressions(t *testing.T) {
+	// 1. *url.Error query-secret redaction: OpenAI key must NEVER leak in Translate error text
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := deadSrv.URL
+	deadSrv.Close()
+
+	rtDead := DefaultRuntimeSettings(DefaultBootstrap())
+	rtDead.MetaTubeURL = deadURL
+	rtDead.TranslatePrimaryEngine = "openai"
+	rtDead.TranslateFallbackEngine = ""
+	rtDead.TranslateOpenAIKey = "sk-must-never-leak-777777"
+
+	cliDead := NewMetaTubeClient(deadURL, "", "", nil, NewResilienceManager(""))
+	defer cliDead.Close()
+	_, _, trErr := cliDead.Translate(context.Background(), "テスト", "ja", "zh-CN", rtDead, true)
+	if trErr == nil {
+		t.Fatal("expected error against closed server")
+	}
+	if strings.Contains(trErr.Error(), "sk-must-never-leak-777777") || strings.Contains(trErr.Error(), "openai-api-key") {
+		t.Fatalf("Translate error leaked query secret: %v", trErr)
+	}
+	// Translation reachability failure must NOT open the global MetaTube scrape circuit breaker!
+	if cliDead.IsCircuitOpen() {
+		t.Fatal("translation failure must NOT trip global MetaTube circuit breaker")
+	}
+
+	// 2. Translation timeout must NOT trip global MetaTube circuit breaker
+	slowTrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/translate" {
+			select {
+			case <-time.After(300 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+			return
+		}
+		writeMockJSON(w, http.StatusOK, map[string]any{"data": []MovieSearchResult{{ID: "ssis00001", Number: "SSIS-001", Provider: "FANZA"}}})
+	}))
+	defer slowTrSrv.Close()
+
+	cliSlow := NewMetaTubeClient(slowTrSrv.URL, "", "", nil, NewResilienceManager(""))
+	defer cliSlow.Close()
+	rtSlow := DefaultRuntimeSettings(DefaultBootstrap())
+	rtSlow.TranslatePrimaryEngine = "googlefree"
+	rtSlow.TranslateFallbackEngine = ""
+	toCtx, toCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer toCancel()
+	if _, _, err := cliSlow.Translate(toCtx, "遅い", "ja", "zh-CN", rtSlow, true); err == nil {
+		t.Fatal("expected timeout error from slow translate")
+	}
+	if cliSlow.IsCircuitOpen() {
+		t.Fatal("translation timeout must NOT open global circuit breaker")
+	}
+	if hits, err := cliSlow.SearchMovies(context.Background(), "SSIS-001", "", true); err != nil || len(hits) != 1 {
+		t.Fatalf("SearchMovies after translation timeout failed: hits=%+v err=%v", hits, err)
+	}
+
+	// 3. SanitizeDiagnosticText scrubs IPv6 while preserving HH:MM:SS timestamps
+	sanitized := SanitizeDiagnosticText("2026-12-31T15:50:06+08:00 dial tcp [2001:db8::1]:8080 from fe80::1 failed", nil)
+	if !strings.Contains(sanitized, "15:50:06") {
+		t.Fatalf("SanitizeDiagnosticText corrupted timestamp: %q", sanitized)
+	}
+	if strings.Contains(sanitized, "2001:db8::1") || strings.Contains(sanitized, "fe80::1") {
+		t.Fatalf("SanitizeDiagnosticText failed to redact IPv6: %q", sanitized)
+	}
+
+	// 4. Standalone handleDBBackup succeeds with 200, HEAD /v1/images/* works, and Setup rejects '|' in username
+	mod, err := New(Options{
+		Bootstrap: &Bootstrap{
+			DataDir: t.TempDir(),
+			APIKey:  "mtt_regression_key",
+		},
+		DevMockMetaTube:    true,
+		DisableMaintenance: true,
+	})
+	if err != nil {
+		t.Fatalf("New standalone: %v", err)
+	}
+	defer mod.Close()
+
+	if _, err := mod.Auth().Setup("bad|user", "password123"); err == nil {
+		t.Fatal("Setup must reject username containing '|'")
+	}
+
+	ui := mod.AdminHandler()
+	bakReq := httptest.NewRequest(http.MethodPost, "/api/v1/db/backup", nil)
+	bakReq.Header.Set("X-API-Key", "mtt_regression_key")
+	bakRec := httptest.NewRecorder()
+	ui.ServeHTTP(bakRec, bakReq)
+	if bakRec.Code != http.StatusOK || !strings.Contains(bakRec.Body.String(), `"path"`) {
+		t.Fatalf("standalone /api/v1/db/backup failed: %d %s", bakRec.Code, bakRec.Body.String())
+	}
+
+	gw := mod.GatewayHandler()
+	headImgReq := httptest.NewRequest(http.MethodHead, "/v1/images/primary/FANZA/ssis00001", nil)
+	headImgReq.RemoteAddr = "127.0.0.1:54321"
+	headImgRec := httptest.NewRecorder()
+	gw.ServeHTTP(headImgRec, headImgReq)
+	if headImgRec.Code != http.StatusOK || headImgRec.Body.Len() != 0 || headImgRec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("HEAD /v1/images/* failed: code=%d bodyLen=%d headers=%v", headImgRec.Code, headImgRec.Body.Len(), headImgRec.Header())
 	}
 }

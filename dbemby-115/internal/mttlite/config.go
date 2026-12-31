@@ -676,16 +676,24 @@ func (p *RuntimeSettingsPatch) ApplyTo(dst *RuntimeSettings) {
 		applySecret(incomingSecret, target)
 	}
 
+	oldProxyURL := dst.ProxyURL
+	if p.ProxyURL != nil {
+		dst.ProxyURL = resolveProxyURLUpdate(p.ProxyURL, dst.ProxyURL)
+	}
+	proxyChanged := p.ProxyURL != nil && !sameEndpointHost(oldProxyURL, dst.ProxyURL, "")
 	if p.MetaTubeURL != nil {
 		oldURL := dst.MetaTubeURL
 		nextURL := strings.TrimRight(strings.TrimSpace(*p.MetaTubeURL), "/")
 		dst.MetaTubeURL = nextURL
-		applyHostBoundSecret(oldURL, nextURL, "", p.MetaTubeToken, &dst.MetaTubeToken)
+		if proxyChanged && isPlainExternalHTTPURL(nextURL) && isMaskOrEmpty(p.MetaTubeToken, dst.MetaTubeToken) {
+			dst.MetaTubeToken = ""
+		} else {
+			applyHostBoundSecret(oldURL, nextURL, "", p.MetaTubeToken, &dst.MetaTubeToken)
+		}
+	} else if proxyChanged && isPlainExternalHTTPURL(dst.MetaTubeURL) && isMaskOrEmpty(p.MetaTubeToken, dst.MetaTubeToken) {
+		dst.MetaTubeToken = ""
 	} else {
 		applySecret(p.MetaTubeToken, &dst.MetaTubeToken)
-	}
-	if p.ProxyURL != nil {
-		dst.ProxyURL = resolveProxyURLUpdate(p.ProxyURL, dst.ProxyURL)
 	}
 	if p.PublicBaseURL != nil {
 		dst.PublicBaseURL = strings.TrimRight(strings.TrimSpace(*p.PublicBaseURL), "/")
@@ -1139,6 +1147,48 @@ func (rt *publicSafeRoundTripper) CloseIdleConnections() {
 	}
 }
 
+// isPlainExternalHTTPURL reports whether rawURL uses cleartext http:// to a non-internal host
+// (where switching HTTP proxy without clearing secrets could expose Bearer tokens to the new proxy).
+func isPlainExternalHTTPURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !strings.EqualFold(u.Scheme, "http") {
+		return false
+	}
+	return u.Hostname() != "" && !IsInternalHost(u.Hostname())
+}
+
+func verifyProxyTargetPublicDNS(ctx context.Context, host string) error {
+	h := strings.Trim(strings.TrimSpace(host), "[]")
+	if err := validatePublicHostName(h); err != nil {
+		return err
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		if isRestrictedPublicIP(ip) {
+			return fmt.Errorf("blocked non-public media IP %q", h)
+		}
+		return nil
+	}
+	// Quick best-effort DNS check to block obvious DNS-rebinding domains like 127.0.0.1.nip.io
+	// before forwarding through a local proxy, while allowing pure remote-resolved proxy hosts when local DNS is unavailable.
+	dCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIPAddr(dCtx, h)
+	if err != nil || len(ips) == 0 {
+		return nil
+	}
+	for _, ipAddr := range ips {
+		ip4 := ipAddr.IP.To4()
+		// Allow Clash/Mihomo TUN Fake-IP (198.18.0.0/15) when routing via proxy, while blocking loopback/RFC1918/metadata.
+		if ip4 != nil && ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19) {
+			continue
+		}
+		if isRestrictedPublicIP(ipAddr.IP) {
+			return fmt.Errorf("blocked non-public resolved IP %s for %q", ipAddr.IP.String(), h)
+		}
+	}
+	return nil
+}
+
 func newPublicSafeTransport(proxyRaw string, allowPrivateForTest bool) *publicSafeRoundTripper {
 	baseDialer := &net.Dialer{
 		Timeout:   20 * time.Second,
@@ -1211,6 +1261,11 @@ func newPublicSafeTransport(proxyRaw string, allowPrivateForTest bool) *publicSa
 						if _, err := ValidatePublicMediaURL(req.URL.String(), allowPrivateForTest); err != nil {
 							return nil, err
 						}
+						if !allowPrivateForTest {
+							if err := verifyProxyTargetPublicDNS(req.Context(), req.URL.Hostname()); err != nil {
+								return nil, err
+							}
+						}
 					}
 					return u, nil
 				}
@@ -1225,6 +1280,7 @@ func newPublicSafeTransport(proxyRaw string, allowPrivateForTest bool) *publicSa
 				}
 				if socksDialer, err := proxy.SOCKS5("tcp", u.Host, auth, baseDialer); err == nil {
 					tr.Proxy = nil
+					isRemoteDNS := strings.EqualFold(u.Scheme, "socks5h")
 					tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 						host, _, splitErr := net.SplitHostPort(addr)
 						if !allowPrivateForTest {
@@ -1233,6 +1289,11 @@ func newPublicSafeTransport(proxyRaw string, allowPrivateForTest bool) *publicSa
 							}
 							if err := validatePublicHostName(host); err != nil {
 								return nil, err
+							}
+							if !isRemoteDNS {
+								if err := verifyProxyTargetPublicDNS(ctx, host); err != nil {
+									return nil, err
+								}
 							}
 						}
 						if cd, ok := socksDialer.(proxy.ContextDialer); ok {
@@ -1281,7 +1342,8 @@ func NewPublicSafeHTTPClient(proxyURL string, timeout time.Duration, allowPrivat
 
 var (
 	reIPv4      = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b`)
-	reBearerTok = regexp.MustCompile(`(?i)(bearer\s+|(?:baidu-app-key|openai-api-key|deepl-api-key|google-api-key|x-emby-token|x-api-key|api[_-]?key|token|sig|password|secret)[=:\s]+)([a-zA-Z0-9._\-/+]{6,})`)
+	reIPv6      = regexp.MustCompile(`(?i)\[[0-9a-f:]+:[0-9a-f:]+(?:%[^\]\s]+)?\](?::\d{1,5})?|\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\b|\b(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f:]+\b|::[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*\b`)
+	reBearerTok = regexp.MustCompile(`(?i)(bearer\s+|(?:baidu-app-key|openai-api-key|deepl-api-key|google-api-key|x-emby-token|x-api-key|api[_-]?key|token|sig|password|secret)[=:\s]+)([a-zA-Z0-9._\-/+%]{6,})`)
 	reJSONSec   = regexp.MustCompile(`(?i)("[^"]*(?:token|secret|password|api[_-]?key|app[_-]?key)"\s*:\s*")([^"]+)(")`)
 	rePrefTok   = regexp.MustCompile(`\b(?:db115|mtt)_[a-zA-Z0-9._\-]{4,}\b`)
 	reCredURL   = regexp.MustCompile(`(https?|socks5h?)://([^:@\s]+):([^@\s]+)@`)
@@ -1340,6 +1402,7 @@ func SanitizeDiagnosticText(input string, rt *RuntimeSettings, extraSecrets ...s
 	out = rePrefTok.ReplaceAllString(out, `[REDACTED_SECRET]`)
 	out = reBearerTok.ReplaceAllString(out, `${1}[REDACTED_SECRET]`)
 	out = reIPv4.ReplaceAllString(out, `[REDACTED_IP]`)
+	out = reIPv6.ReplaceAllString(out, `[REDACTED_IP]`)
 
 	return out
 }
