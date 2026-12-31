@@ -21,6 +21,7 @@ import (
 
 const (
 	metaKeyObservedUAs = "observed_player_uas"
+	metaKeyEmbyProbeUA = "emby_probe_ua"
 	defaultRedirectTTL = 30 * time.Minute
 	maxRedirectCache   = 500
 )
@@ -42,6 +43,7 @@ type Resolver struct {
 	mu          sync.RWMutex
 	cache       map[string]cachedRedirect
 	observedUAs []string
+	embyProbeUA string
 	sf          singleflight.Group
 }
 
@@ -53,15 +55,24 @@ func NewResolver(store *Store, client drive.DriveClient) *Resolver {
 		cache:  make(map[string]cachedRedirect),
 	}
 	if store != nil {
+		r.embyProbeUA = strings.TrimSpace(store.GetMeta(metaKeyEmbyProbeUA, ""))
 		raw := store.GetMeta(metaKeyObservedUAs, "[]")
 		var saved []string
 		if err := json.Unmarshal([]byte(raw), &saved); err == nil {
 			for _, u := range saved {
-				if clean := strings.TrimSpace(u); clean != "" {
-					r.observedUAs = append(r.observedUAs, clean)
-					if len(r.observedUAs) >= 3 {
-						break
+				clean := strings.TrimSpace(u)
+				if clean == "" {
+					continue
+				}
+				if strings.HasPrefix(strings.ToLower(clean), "lavf/") {
+					if r.embyProbeUA == "" {
+						r.embyProbeUA = clean
 					}
+					continue
+				}
+				r.observedUAs = append(r.observedUAs, clean)
+				if len(r.observedUAs) >= 3 {
+					break
 				}
 			}
 		}
@@ -105,13 +116,32 @@ func (r *Resolver) PrimaryPlayerUA() string {
 	return r.observedUAs[0]
 }
 
+// EmbyProbeUA returns the observed Emby/Jellyfin ffprobe User-Agent (e.g. "Lavf/59.27.100").
+func (r *Resolver) EmbyProbeUA() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.embyProbeUA
+}
+
 // NotePlayerUA records a real player User-Agent so future prewarms hit 0ms cache.
+// Emby/Jellyfin ffprobe UAs ("Lavf/...") are tracked separately so they never displace
+// the user's primary desktop player (libmpv / PotPlayer) while still enabling 0ms Emby probe prewarm!
 func (r *Resolver) NotePlayerUA(ua string) {
 	clean := strings.TrimSpace(ua)
 	if clean == "" {
 		return
 	}
 	low := strings.ToLower(clean)
+	if strings.HasPrefix(low, "lavf/") {
+		r.mu.Lock()
+		changed := r.embyProbeUA != clean
+		r.embyProbeUA = clean
+		r.mu.Unlock()
+		if changed && r.store != nil {
+			_ = r.store.SetMeta(metaKeyEmbyProbeUA, clean)
+		}
+		return
+	}
 	looksProbe := strings.Contains(low, "python-urllib") || strings.Contains(low, "curl/") || strings.Contains(low, "healthcheck") || strings.Contains(low, "go-http-client")
 	isFallback := clean == "PotPlayer"
 
@@ -309,6 +339,48 @@ func (r *Resolver) PrewarmAsync(items []Item, explicitUA string) {
 			cancel()
 			if err != nil {
 				log.Printf("prewarm(%s, %q) ignored: %v", firstPC, ua, err)
+			}
+		}
+	}()
+}
+
+// PrewarmForEmbyAsync warms 115 302 CDN links for the observed Emby ffprobe UA ("Lavf/...")
+// concurrently right when Emby ingest starts, turning ffprobe's first /p/ request into a 0ms HIT.
+func (r *Resolver) PrewarmForEmbyAsync(items []Item) {
+	if len(items) == 0 || !r.client.IsLoggedIn() {
+		return
+	}
+	ua := r.EmbyProbeUA()
+	if ua == "" {
+		return
+	}
+	limit := len(items)
+	if limit > 4 {
+		limit = 4
+	}
+	pickCodes := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		if pc := strings.TrimSpace(items[i].PickCode); pc != "" {
+			pickCodes = append(pickCodes, pc)
+		}
+	}
+	if len(pickCodes) == 0 {
+		return
+	}
+	go func() {
+		for _, pc := range pickCodes {
+			key := cacheKey(pc, ua)
+			r.mu.RLock()
+			entry, ok := r.cache[key]
+			r.mu.RUnlock()
+			if ok && entry.expiresAt.After(time.Now().Add(time.Minute)) {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			_, _, err := r.Resolve(ctx, pc, ua, false)
+			cancel()
+			if err != nil {
+				log.Printf("prewarm-emby(%s, %q) ignored: %v", pc, ua, err)
 			}
 		}
 	}()

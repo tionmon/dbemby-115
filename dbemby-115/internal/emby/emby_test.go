@@ -386,7 +386,7 @@ func TestEmbyBootstrapPrewarmAndConcurrentIngestEndToEnd(t *testing.T) {
 		t.Fatalf("updated Emby config not ready: %+v", updatedCfg.PublicView())
 	}
 	mu.Lock()
-	if monitorDelay != 2 || mtSavedServer != "http://192.168.1.164:11513/mtt" || !strings.Contains(whSavedURL, "api_key=db115_test_token") || len(whSavedEvents) != 1 || whSavedEvents[0] != "library.new" {
+	if monitorDelay != 1 || mtSavedServer != "http://192.168.1.164:11513/mtt" || !strings.Contains(whSavedURL, "api_key=db115_test_token") || len(whSavedEvents) != 1 || whSavedEvents[0] != "library.new" {
 		mu.Unlock()
 		t.Fatalf("bootstrap side effects mismatch: delay=%d mt=%q wh=%q events=%v", monitorDelay, mtSavedServer, whSavedURL, whSavedEvents)
 	}
@@ -448,6 +448,7 @@ func TestEmbyBootstrapPrewarmAndConcurrentIngestEndToEnd(t *testing.T) {
 		"movie.nfo",
 		"poster.jpg",
 		"fanart.jpg",
+		"thumb.jpg",
 		"backdrop1.jpg",
 		filepath.Join("trailers", "trailer.strm"),
 	} {
@@ -525,5 +526,36 @@ func TestEmbyBootstrapPrewarmAndConcurrentIngestEndToEnd(t *testing.T) {
 	singleStrm, err := os.ReadFile(filepath.Join(strmDir, "2", "200GANA-2348", "200GANA-2348.strm"))
 	if err != nil || strings.TrimSpace(string(singleStrm)) != "http://192.168.1.164:11513/p/pcgana1/200GANA-2348.mp4" {
 		t.Fatalf("FinalizeAfterPush failed to write single .strm: content=%q err=%v", string(singleStrm), err)
+	}
+}
+
+func TestFastProviderAndBucketPrecreation(t *testing.T) {
+	cases := []struct {
+		code     string
+		disabled []string
+		want     string
+	}{
+		{"JUR-939", nil, "FANZA"},
+		{"JUR-939", []string{"FANZA"}, ""},
+		{"200GANA-2348", nil, "MGS"},
+		{"SIRO-5123", nil, "MGS"},
+		{"FC2-PPV-1234567", nil, "FC2"},
+		{"010125-001", nil, ""},
+		{"HEYZO-1234", nil, ""},
+	}
+	for _, tc := range cases {
+		if got := fastProviderForCode(tc.code, tc.disabled); got != tc.want {
+			t.Fatalf("fastProviderForCode(%q, %v) = %q, want %q", tc.code, tc.disabled, got, tc.want)
+		}
+	}
+	dir := filepath.Join(t.TempDir(), "strm")
+	if err := EnsureBucketDirs(dir); err != nil {
+		t.Fatalf("EnsureBucketDirs: %v", err)
+	}
+	for _, b := range []string{"0", "9", "A", "Z", "_"} {
+		st, err := os.Stat(filepath.Join(dir, b))
+		if err != nil || !st.IsDir() {
+			t.Fatalf("expected bucket dir %s to exist, err=%v", b, err)
+		}
 	}
 }

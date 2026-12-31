@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -97,6 +98,25 @@ type nfoUniqueID struct {
 	Type    string `xml:"type,attr"`
 	Default bool   `xml:"default,attr,omitempty"`
 	Value   string `xml:",chardata"`
+}
+
+// EnsureBucketDirs pre-creates the 37 single-character bucket folders (0-9, A-Z, _) under
+// strmLocalDir once so future ingests never create a brand-new folder directly under /strm
+// (which would trigger an Emby root /strm refresh instead of an O(1) single-bucket scan).
+func EnsureBucketDirs(strmLocalDir string) error {
+	base := strings.TrimSpace(strmLocalDir)
+	if base == "" {
+		return nil
+	}
+	clean := filepath.Clean(base)
+	if err := os.MkdirAll(clean, 0o755); err != nil {
+		return err
+	}
+	const buckets = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+	for i := 0; i < len(buckets); i++ {
+		_ = os.MkdirAll(filepath.Join(clean, buckets[i:i+1]), 0o755)
+	}
+	return nil
 }
 
 // LocalWorkDir computes the host filesystem folder `<strmLocalDir>/<FirstLetter>/<CODE>`.
@@ -233,6 +253,52 @@ func dedupStrings(in []string) []string {
 	return out
 }
 
+var (
+	reStandardJAVCode = regexp.MustCompile(`^[A-Z]{2,6}-\d{2,5}$`)
+	reNumericMGSPrefix = regexp.MustCompile(`^\d{3}[A-Z]{2,6}-\d{2,5}$`)
+	reUncensoredDate   = regexp.MustCompile(`^\d{6}[-_]\d{2,3}$`)
+)
+
+// fastProviderForCode picks the highest-hit-rate MetaTube provider for an immediate
+// single-provider fast query (~250ms instead of waiting ~2.3s for all slow providers).
+// Callers transparently fall back to full multi-provider search on any miss.
+func fastProviderForCode(code string, disabled []string) string {
+	up := strings.ToUpper(strings.TrimSpace(code))
+	if up == "" {
+		return ""
+	}
+	disabledSet := make(map[string]bool, len(disabled))
+	for _, p := range disabled {
+		disabledSet[strings.ToUpper(strings.TrimSpace(p))] = true
+	}
+	pick := func(p string) string {
+		if disabledSet[strings.ToUpper(p)] {
+			return ""
+		}
+		return p
+	}
+	if strings.HasPrefix(up, "FC2") {
+		return pick("FC2")
+	}
+	if reUncensoredDate.MatchString(up) ||
+		strings.HasPrefix(up, "CARIB") ||
+		strings.HasPrefix(up, "1PONDO") ||
+		strings.HasPrefix(up, "HEYZO") ||
+		strings.HasPrefix(up, "10MUSUME") ||
+		strings.HasPrefix(up, "PACO") ||
+		strings.HasPrefix(up, "TOKYO-HOT") ||
+		strings.HasPrefix(up, "HEYDOUGA") {
+		return ""
+	}
+	if reNumericMGSPrefix.MatchString(up) || strings.HasPrefix(up, "SIRO-") {
+		return pick("MGS")
+	}
+	if reStandardJAVCode.MatchString(up) {
+		return pick("FANZA")
+	}
+	return ""
+}
+
 func (s *Service) scrapeWorkMetadata(ctx context.Context, code string, hints *WorkHints) *ScrapedWork {
 	work := &ScrapedWork{
 		Code:   code,
@@ -248,7 +314,17 @@ func (s *Service) scrapeWorkMetadata(ctx context.Context, code string, hints *Wo
 			Words:   rt.CleanerWords,
 			Regexes: rt.CleanerRegexes,
 		})
-		if hits, err := s.mtt.MetaTube().SearchMovieWithFallbackFiltered(mtCtx, parsed, code, "", "", rt.DisabledProviders); err == nil && len(hits) > 0 {
+		var hits []mttlite.MovieSearchResult
+		var err error
+		if fastProv := fastProviderForCode(code, rt.DisabledProviders); fastProv != "" {
+			fastCtx, fastCancel := context.WithTimeout(mtCtx, 4*time.Second)
+			hits, err = s.mtt.MetaTube().SearchMovieWithFallbackFiltered(fastCtx, parsed, code, "", fastProv, rt.DisabledProviders)
+			fastCancel()
+		}
+		if len(hits) == 0 {
+			hits, err = s.mtt.MetaTube().SearchMovieWithFallbackFiltered(mtCtx, parsed, code, "", "", rt.DisabledProviders)
+		}
+		if err == nil && len(hits) > 0 {
 			hits = mttlite.FilterAndSortSearchHits(hits, rt)
 			if len(hits) > 0 {
 				top := hits[0]
@@ -337,15 +413,25 @@ func (s *Service) scrapeWorkMetadata(ctx context.Context, code string, hints *Wo
 						}
 					}
 					if s.mtt.Trailers() != nil {
-						wg.Add(1)
-						go func() {
-							defer wg.Done()
-							if cands, tErr := s.mtt.Trailers().Resolve(mtCtx, code, info.Provider, info.ID, nil); tErr == nil && len(cands) > 0 {
-								best := cands[0]
-								pubBase := s.effectiveMTTBaseURL()
-								signedTr = s.mtt.Trailers().BuildDynamicSTRMURL(pubBase, code, best.Provider, best.ID)
-							}
-						}()
+						// 0ms fast-path: GetMovieInfo already reports PreviewVideoURL/HLSURL, and
+						// BuildDynamicSTRMURL signs a dynamic proxy URL resolved on playback —
+						// avoiding 1~9s of redundant upstream trailer HEAD/probing during ingest!
+						if strings.TrimSpace(info.PreviewVideoURL) != "" || strings.TrimSpace(info.PreviewVideoHLSURL) != "" {
+							pubBase := s.effectiveMTTBaseURL()
+							signedTr = s.mtt.Trailers().BuildDynamicSTRMURL(pubBase, code, info.Provider, info.ID)
+						} else if hints == nil || strings.TrimSpace(hints.TrailerURL) == "" {
+							wg.Add(1)
+							go func() {
+								defer wg.Done()
+								trCtx, trCancel := context.WithTimeout(mtCtx, 3500*time.Millisecond)
+								defer trCancel()
+								if cands, tErr := s.mtt.Trailers().Resolve(trCtx, code, info.Provider, info.ID, nil); tErr == nil && len(cands) > 0 {
+									best := cands[0]
+									pubBase := s.effectiveMTTBaseURL()
+									signedTr = s.mtt.Trailers().BuildDynamicSTRMURL(pubBase, code, best.Provider, best.ID)
+								}
+							}()
+						}
 					}
 					wg.Wait()
 
@@ -585,17 +671,15 @@ func (s *Service) writeWorkAssets(ctx context.Context, cfg Config, work *Scraped
 		}
 	}
 
-	// 3. Download & write poster.jpg, fanart.jpg, and backdrop1..N.jpg concurrently
+	// 3. Download & write poster.jpg, fanart.jpg (+ zero-cost thumb.jpg), and backdrop1..N.jpg concurrently
 	if cfg.WriteArtwork {
 		proxyURL := ""
-		allowPrivate := s.allowPrivateForTest
 		var mtRT *mttlite.RuntimeSettings
 		if s.mtt != nil {
 			mtRT = s.mtt.Settings()
 			proxyURL = strings.TrimSpace(mtRT.ProxyURL)
 		}
-		imgHC := mttlite.NewPublicSafeHTTPClient(proxyURL, 15*time.Second, allowPrivate)
-		defer imgHC.CloseIdleConnections()
+		imgHC := s.getPooledImageClient(proxyURL)
 
 		// Poster (prefer MTT smart-cropped primary image!)
 		posterPath := filepath.Join(localDir, "poster.jpg")
@@ -642,9 +726,10 @@ func (s *Service) writeWorkAssets(ctx context.Context, cfg Config, work *Scraped
 			}()
 		}
 
-		// Fanart (landscape backdrop)
+		// Fanart (landscape backdrop) + zero-cost thumb.jpg mirror so Emby immediately has Thumb on first scan
 		fanartPath := filepath.Join(localDir, "fanart.jpg")
-		if forceOverwrite || !fileExistsNonEmpty(fanartPath) {
+		thumbPath := filepath.Join(localDir, "thumb.jpg")
+		if forceOverwrite || !fileExistsNonEmpty(fanartPath) || !fileExistsNonEmpty(thumbPath) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -668,11 +753,14 @@ func (s *Service) writeWorkAssets(ctx context.Context, cfg Config, work *Scraped
 						wroteImages++
 						mu.Unlock()
 					}
+					if forceOverwrite || !fileExistsNonEmpty(thumbPath) {
+						_ = writeFileAtomic(thumbPath, raw, 0o644)
+					}
 				}
 			}()
 		}
 
-		// HD Backdrops (stills) in bounded concurrency of 3
+		// HD Backdrops (stills) in bounded concurrency of 6 (1 single wave over pooled keep-alive!)
 		maxBD := cfg.MaxBackdrops
 		if maxBD > 0 && len(work.PreviewImages) > 0 {
 			limit := len(work.PreviewImages)
@@ -683,7 +771,7 @@ func (s *Service) writeWorkAssets(ctx context.Context, cfg Config, work *Scraped
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				sem := make(chan struct{}, 3)
+				sem := make(chan struct{}, 6)
 				var bdWg sync.WaitGroup
 				var seenMu sync.Mutex
 				seenSHA := make(map[string]struct{}, limit)

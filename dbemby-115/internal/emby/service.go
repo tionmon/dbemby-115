@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path"
 	"path/filepath"
@@ -62,11 +63,12 @@ type Service struct {
 	store      *Store
 	client     *Client
 	mediaStore *media.Store
+	resolver   *media.Resolver
 	mtt        *mttlite.Module
 	trailer    *trailer.Resolver
 
-	defaultPlayBaseURL string
-	apiToken           string
+	defaultPlayBaseURL  string
+	apiToken            string
 	allowPrivateForTest bool
 
 	sf         singleflight.Group
@@ -76,6 +78,14 @@ type Service struct {
 	stageMu    sync.Mutex
 	stageChans map[string]chan struct{} // canonical code -> closed when current PreStage finishes
 
+	imgClientMu    sync.Mutex
+	imgClient      *http.Client
+	imgClientProxy string
+	imgClientPriv  bool
+
+	bucketMu      sync.Mutex
+	bucketInitDir string
+
 	stopCtx    context.Context
 	stopCancel context.CancelFunc
 	bgWg       sync.WaitGroup
@@ -84,6 +94,7 @@ type Service struct {
 // ServiceOptions configures Service dependencies.
 type ServiceOptions struct {
 	MediaStore         *media.Store
+	Resolver           *media.Resolver
 	MTTLite            *mttlite.Module
 	Trailer            *trailer.Resolver
 	DefaultStrmDir     string
@@ -110,6 +121,7 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		store:              store,
 		client:             NewClient(),
 		mediaStore:         opts.MediaStore,
+		resolver:           opts.Resolver,
 		mtt:                opts.MTTLite,
 		trailer:            opts.Trailer,
 		defaultPlayBaseURL: strings.TrimRight(strings.TrimSpace(opts.DefaultPlayBaseURL), "/"),
@@ -142,6 +154,50 @@ func (s *Service) Close() {
 	s.bgWg.Wait()
 	if s.client != nil {
 		s.client.CloseIdleConnections()
+	}
+	s.imgClientMu.Lock()
+	if s.imgClient != nil {
+		s.imgClient.CloseIdleConnections()
+		s.imgClient = nil
+	}
+	s.imgClientMu.Unlock()
+}
+
+func (s *Service) getPooledImageClient(proxyURL string) *http.Client {
+	cleanProxy := strings.TrimSpace(proxyURL)
+	priv := s.allowPrivateForTest
+	s.imgClientMu.Lock()
+	defer s.imgClientMu.Unlock()
+	if s.imgClient != nil && s.imgClientProxy == cleanProxy && s.imgClientPriv == priv {
+		return s.imgClient
+	}
+	if s.imgClient != nil {
+		s.imgClient.CloseIdleConnections()
+	}
+	s.imgClient = mttlite.NewPublicSafeHTTPClient(cleanProxy, 15*time.Second, priv)
+	s.imgClientProxy = cleanProxy
+	s.imgClientPriv = priv
+	return s.imgClient
+}
+
+func (s *Service) ensureBucketDirsOnce(strmLocalDir string) {
+	clean := filepath.Clean(strings.TrimSpace(strmLocalDir))
+	if clean == "" || clean == "." {
+		return
+	}
+	s.bucketMu.Lock()
+	if s.bucketInitDir == clean {
+		s.bucketMu.Unlock()
+		return
+	}
+	s.bucketInitDir = clean
+	s.bucketMu.Unlock()
+	_ = EnsureBucketDirs(clean)
+}
+
+func (s *Service) prewarmEmby302(items []media.Item) {
+	if s.resolver != nil && len(items) > 0 {
+		s.resolver.PrewarmForEmbyAsync(items)
 	}
 }
 
@@ -292,9 +348,9 @@ func (s *Service) Prewarm(ctx context.Context, rawCode string, hints *WorkHints,
 		prepared115 bool
 	)
 
-	// 1. Ensure parent letter folder exists on local filesystem (fast, zero leaf clutter)
+	// 1. Pre-create the 37 bucket folders once so future ingests never trigger a root /strm refresh
 	if cfg.StrmLocalDir != "" {
-		_ = os.MkdirAll(filepath.Join(cfg.StrmLocalDir, media.FirstLetterForCode(code)), 0o755)
+		s.ensureBucketDirsOnce(cfg.StrmLocalDir)
 	}
 
 	// 2. Warm MTT metadata + trailer URL (singleflight deduplicated)
@@ -490,6 +546,9 @@ func (s *Service) FinalizeAfterPush(ctx context.Context, jobID, rawCode string, 
 		}
 		return
 	}
+	s.ensureBucketDirsOnce(cfg.StrmLocalDir)
+	// Warm 115 302 link for Emby ffprobe UA ("Lavf/...") right away so ProbeMediaInfo hits 0ms cache!
+	s.prewarmEmby302(items)
 
 	// Wait for concurrent PreStage goroutine (usually already finished while 115 was running!)
 	s.waitPreStage(ctx, code)
@@ -618,6 +677,9 @@ func (s *Service) IngestFromLibraryAsync(jobID, rawCode string, items []media.It
 		}
 
 		playBase := s.resolvePlayBaseURL(cfg, playBaseOverride)
+		s.ensureBucketDirsOnce(cfg.StrmLocalDir)
+		// Warm 115 302 link for Emby ffprobe UA ("Lavf/...") IN PARALLEL with PreStage -> 0ms HIT on ffprobe!
+		s.prewarmEmby302(items)
 
 		// Complete PreStage (MTT scrape + movie.nfo + parallel artwork + trailer) BEFORE dropping .strm,
 		// preventing Emby's 2s inotify monitor from scanning an empty .strm and writing a blank <CODE>.nfo.
@@ -839,7 +901,7 @@ func (s *Service) triggerScanAndLocate(ctx context.Context, cfg Config, code, em
 			if it, err := s.client.FindMovieByCode(ctx, cfg.ServerURL, cfg.APIKey, code, embyDir, embyPaths...); err == nil && it != nil {
 				return it
 			}
-			timer := time.NewTimer(400 * time.Millisecond)
+			timer := time.NewTimer(180 * time.Millisecond)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -925,6 +987,9 @@ func (s *Service) BootstrapFreshEmby(ctx context.Context, req BootstrapRequest) 
 			wh += "?api_key=" + s.apiToken
 		}
 		req.WebhookURL = wh
+	}
+	if strings.TrimSpace(req.StrmLocalDir) != "" {
+		s.ensureBucketDirsOnce(req.StrmLocalDir)
 	}
 	res, err := s.client.Bootstrap(ctx, req)
 	if err != nil {

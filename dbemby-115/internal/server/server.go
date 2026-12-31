@@ -35,7 +35,7 @@ import (
 	"dbemby-115/internal/translate"
 )
 
-const Version = "1.8.0"
+const Version = "1.8.1"
 
 const metaKeyAPIToken = "api_token_v1"
 
@@ -154,6 +154,7 @@ func New(cfg config.Config, client drive.DriveClient, store *media.Store, resolv
 	}
 	embySvc, embyErr := emby.NewService(emby.ServiceOptions{
 		MediaStore:         store,
+		Resolver:           resolver,
 		MTTLite:            mttMod,
 		Trailer:            tr,
 		DefaultStrmDir:     defaultStrmDir,

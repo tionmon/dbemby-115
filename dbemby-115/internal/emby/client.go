@@ -230,7 +230,7 @@ func (c *Client) doJSON(ctx context.Context, method, fullURL, token string, body
 		req.Header.Set("X-Emby-Token", token)
 		req.Header.Set("X-MediaBrowser-Token", token)
 	}
-	req.Header.Set("X-Emby-Authorization", `MediaBrowser Client="dbemby-115", Device="dbemby-115", DeviceId="dbemby-115-server", Version="1.8.0"`)
+	req.Header.Set("X-Emby-Authorization", `MediaBrowser Client="dbemby-115", Device="dbemby-115", DeviceId="dbemby-115-server", Version="1.8.1"`)
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return 0, nil, err
@@ -644,7 +644,7 @@ func (c *Client) Bootstrap(ctx context.Context, req BootstrapRequest) (*Bootstra
 	wantLibrary := req.CreateLibrary == nil || *req.CreateLibrary
 	monitorDelay := req.MonitorDelaySec
 	if monitorDelay <= 0 {
-		monitorDelay = 2
+		monitorDelay = 1
 	}
 
 	res := &BootstrapResult{

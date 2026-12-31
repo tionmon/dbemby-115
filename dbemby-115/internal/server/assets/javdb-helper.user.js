@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavDB 助手（预告 / VR / 短评 / 115 / Emby）
 // @namespace    https://github.com/tionmon/dbemby
-// @version      1.8.0
+// @version      1.8.1
 // @description  JavDB 作品页与列表页增强：Emby 一键并发预刮削与 STRM 极速入库、详情页自动预热、全屏沉浸海报墙、自定义列表卡片与过滤、外挂字幕 115 直传、演员百科与跨设备收藏屏蔽、4 站稳定磁力聚合、预告片/VR、标题翻译与 302 极速起播。
 // @author       tionmon
 // @match        https://javdb.com/*
@@ -6627,38 +6627,50 @@
   }
 
   const cardMagnetsCache = new Map();
+  const cardMagnetsInflight = new Map();
 
   async function loadMagnetsForCard(movieId) {
     const key = String(movieId || "");
     if (!key) throw new Error("缺少影片 ID");
     const cached = cardMagnetsCache.get(key);
     if (cached && Date.now() - cached.at < 120000) return cached;
-    const url = `${location.origin}/v/${encodeURIComponent(key)}`;
-    const response = await gmRequest({
-      method: "GET",
-      url,
-      headers: {
-        Accept: "text/html,application/xhtml+xml",
-      },
-      withCredentials: true,
-      timeout: 20000,
+    if (cardMagnetsInflight.has(key)) return cardMagnetsInflight.get(key);
+    const reqPromise = (async () => {
+      const url = `${location.origin}/v/${encodeURIComponent(key)}`;
+      const response = await gmRequest({
+        method: "GET",
+        url,
+        headers: {
+          Accept: "text/html,application/xhtml+xml",
+        },
+        withCredentials: true,
+        timeout: 20000,
+      });
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error(`读取作品页失败：HTTP ${response.status}`);
+      }
+      let pathname = "";
+      try {
+        pathname = new URL(response.finalUrl || url, location.origin).pathname;
+      } catch (_) {
+        pathname = "";
+      }
+      if (/^\/login(?:\/|$)/i.test(pathname)) {
+        throw new Error("需要登录 JavDB 才能读取磁力链接");
+      }
+      const doc = new DOMParser().parseFromString(response.responseText || "", "text/html");
+      const entry = {
+        magnets: extractMagnetsFromDocument(doc),
+        hints: extractDetailPageHints(doc),
+        at: Date.now(),
+      };
+      cardMagnetsCache.set(key, entry);
+      return entry;
+    })().finally(() => {
+      cardMagnetsInflight.delete(key);
     });
-    if (response.status < 200 || response.status >= 300) {
-      throw new Error(`读取作品页失败：HTTP ${response.status}`);
-    }
-    let pathname = "";
-    try {
-      pathname = new URL(response.finalUrl || url, location.origin).pathname;
-    } catch (_) {
-      pathname = "";
-    }
-    if (/^\/login(?:\/|$)/i.test(pathname)) {
-      throw new Error("需要登录 JavDB 才能读取磁力链接");
-    }
-    const doc = new DOMParser().parseFromString(response.responseText || "", "text/html");
-    const entry = { magnets: extractMagnetsFromDocument(doc), at: Date.now() };
-    cardMagnetsCache.set(key, entry);
-    return entry;
+    cardMagnetsInflight.set(key, reqPromise);
+    return reqPromise;
   }
 
   function open115Modal(options = {}) {
@@ -8092,32 +8104,45 @@
     job.submittingToServer = true;
     try {
       if (!job.embyOnly && !job.magnet) {
-        const hasCachedMagnets = Boolean(
-          job.movieId
-          && cardMagnetsCache.has(String(job.movieId))
-          && Date.now() - cardMagnetsCache.get(String(job.movieId)).at < 120000,
-        );
-        const magnetPromise = preStartedMagnetPromise
-          || (job.movieId
-            ? loadMagnetsForCard(job.movieId).then((entry) => entry.magnets || [])
-            : Promise.resolve(getMagnets()));
+        const cachedEntry = job.movieId ? cardMagnetsCache.get(String(job.movieId)) : null;
+        const hasCachedMagnets = Boolean(cachedEntry && Date.now() - cachedEntry.at < 120000);
+        const magnetEntryPromise = preStartedMagnetPromise
+          ? Promise.resolve(preStartedMagnetPromise).then((m) => (Array.isArray(m) ? { magnets: m, hints: null } : m))
+          : (job.movieId
+            ? loadMagnetsForCard(job.movieId)
+            : Promise.resolve({ magnets: getMagnets(), hints: null }));
+
+        // Emby fire-and-forget prewarm: NEVER block 115 offline submission on MTT scraping!
+        // Server-side singleflight deduplicates this in-flight scrape with StartPreStageAsync.
+        if (job.embySync) {
+          dbembyServerJson(baseUrl, cfg.token, "/api/emby/prewarm", {
+            method: "POST",
+            body: { code: job.code, prepare115: false, hints: job.hints || null },
+            timeout: 12000,
+          }).catch(() => null);
+        }
 
         let magnets = [];
         if (!hasCachedMagnets && job.movieId) {
-          // Optimization #2: fetch JavDB detail magnets & pre-create 115 target folder on LE IN PARALLEL!
-          appendJobLog(job, job.embySync ? "并行读取磁力、预热 Emby 刮削并预建 115 目录…" : "并行读取磁力并预建 115 目标目录…", 14, { silentSave: true });
-          const prepPath = job.embySync ? "/api/emby/prewarm" : "/api/push/prepare";
-          const prepBody = job.embySync ? { code: job.code, prepare115: true, hints: job.hints || null } : { code: job.code };
-          const preparePromise = dbembyServerJson(baseUrl, cfg.token, prepPath, {
+          // Only await fast 115 folder prep (~0.3s) in parallel with JavDB detail HTML (~0.6s)!
+          appendJobLog(job, job.embySync ? "并行抓取磁力、预建 115 目录并异步抢跑 Emby 刮削…" : "并行读取磁力并预建 115 目标目录…", 14, { silentSave: true });
+          const prepare115Promise = dbembyServerJson(baseUrl, cfg.token, "/api/push/prepare", {
             method: "POST",
-            body: prepBody,
-            timeout: 8000,
+            body: { code: job.code },
+            timeout: 6000,
           }).catch(() => null);
-          const [loadedMagnets] = await Promise.all([magnetPromise, preparePromise]);
-          magnets = loadedMagnets || [];
+          const [loadedEntry] = await Promise.all([magnetEntryPromise, prepare115Promise]);
+          magnets = (loadedEntry && loadedEntry.magnets) || [];
+          if (!job.hints && loadedEntry && loadedEntry.hints) {
+            job.hints = loadedEntry.hints;
+          }
         } else {
           appendJobLog(job, "正在读取作品磁力链接…", 14, { silentSave: true });
-          magnets = (await magnetPromise) || [];
+          const loadedEntry = await magnetEntryPromise;
+          magnets = (loadedEntry && loadedEntry.magnets) || [];
+          if (!job.hints && loadedEntry && loadedEntry.hints) {
+            job.hints = loadedEntry.hints;
+          }
         }
 
         const defaultIdx = chooseDefaultDownloadIndex(magnets);
@@ -8852,14 +8877,19 @@
     if (set.size === 0) trackedEmbyButtons.delete(key);
   });
 
-  function extractDetailPageHints() {
-    if (!getMovieId()) return null;
+  function extractDetailPageHints(rootDoc = document) {
+    const isLive = rootDoc === document;
+    if (isLive && !getMovieId()) return null;
+    if (!rootDoc || typeof rootDoc.querySelector !== "function") return null;
     const hints = {};
-    const titleEl = document.querySelector(".video-detail .current-title, h2.title strong.current-title, h2.title");
+    const titleEl = rootDoc.querySelector(".video-detail .current-title, h2.title strong.current-title, h2.title");
     if (titleEl) hints.title = (titleEl.textContent || "").trim();
-    const coverImg = document.querySelector(".column-video-cover img.video-cover, .column-video-cover img");
-    if (coverImg && coverImg.src) hints.coverUrl = coverImg.src;
-    const blocks = document.querySelectorAll(".movie-panel-info .panel-block");
+    const coverImg = rootDoc.querySelector(".column-video-cover img.video-cover, .column-video-cover img");
+    if (coverImg) {
+      const src = coverImg.getAttribute("src") || coverImg.getAttribute("data-src") || coverImg.src || "";
+      if (src) hints.coverUrl = src;
+    }
+    const blocks = rootDoc.querySelectorAll(".movie-panel-info .panel-block");
     for (const b of blocks) {
       const lbl = (b.querySelector("strong")?.textContent || "").trim();
       const valEl = b.querySelector(".value");
@@ -8872,7 +8902,7 @@
         hints.tags = [...valEl.querySelectorAll("a")].map((a) => (a.textContent || "").trim()).filter(Boolean);
       }
     }
-    return hints;
+    return Object.keys(hints).length ? hints : null;
   }
 
   function scheduleEmbyDetailPrewarm(code) {
@@ -8934,11 +8964,16 @@
       }
     }
 
-    const hints = getMovieId() ? extractDetailPageHints() : null;
+    let hints = getMovieId() ? extractDetailPageHints() : null;
 
-    // 2. Check current 115 + Emby status (fast cache or single lookup)
+    // 2. Check current 115 + Emby status (fast cache or single lookup; on list cards
+    //    speculatively start loading detail magnets in parallel so cold clicks don't serialize!)
     let playEntry = getCachedPlayRecord(targetCode);
+    let speculativeMagnetPromise = null;
     if (!playEntry) {
+      if (context && context.movieId) {
+        speculativeMagnetPromise = loadMagnetsForCard(context.movieId).catch(() => null);
+      }
       if (triggerButton) {
         triggerButton.dataset.busy = "1";
         triggerButton.classList.add("is-busy");
@@ -9008,7 +9043,14 @@
       }
     }
 
-    // Manual mode (or no auto magnet found): open modal with embySync enabled!
+    // Manual mode (or no auto magnet found): fire Emby prewarm + 115 folder prep IMMEDIATELY
+    // in background so human think-time while picking a magnet hides 100% of MTT scrape + 115 mkdir!
+    dbembyServerJson(base, cfg.token, "/api/emby/prewarm", {
+      method: "POST",
+      body: { code: targetCode, prepare115: true, hints },
+      timeout: 12000,
+    }).catch(() => null);
+
     if (triggerButton) {
       triggerButton.dataset.busy = "1";
       triggerButton.classList.add("is-busy");
@@ -9017,8 +9059,11 @@
     let fetchError = "";
     try {
       if (context && context.movieId) {
-        const entry = await loadMagnetsForCard(context.movieId);
-        magnets = entry.magnets || [];
+        const entry = (await speculativeMagnetPromise) || (await loadMagnetsForCard(context.movieId));
+        magnets = (entry && entry.magnets) || [];
+        if (!hints && entry && entry.hints) {
+          hints = entry.hints;
+        }
       } else {
         magnets = getMagnets();
       }
