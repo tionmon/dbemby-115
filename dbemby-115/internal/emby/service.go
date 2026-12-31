@@ -86,6 +86,10 @@ type Service struct {
 	bucketMu      sync.Mutex
 	bucketInitDir string
 
+	bgMu       sync.Mutex
+	closing    bool
+	ingestSem  chan struct{}
+	probeSem   chan struct{}
 	stopCtx    context.Context
 	stopCancel context.CancelFunc
 	bgWg       sync.WaitGroup
@@ -128,10 +132,13 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		apiToken:           strings.TrimSpace(opts.APIToken),
 		prewarmMap:         make(map[string]prewarmEntry),
 		stageChans:         make(map[string]chan struct{}),
+		ingestSem:          make(chan struct{}, 4),
+		probeSem:           make(chan struct{}, 3),
 		stopCtx:            ctx,
 		stopCancel:         cancel,
 	}
 	cfgMgr.OnChange(func(next Config) {
+		svc.client.InvalidateAdminUserID("")
 		svc.syncToMTTIfEnabled(next)
 	})
 	return svc, nil
@@ -147,10 +154,30 @@ func (s *Service) ConfigManager() *ConfigManager { return s.cfgMgr }
 func (s *Service) Store() *Store                { return s.store }
 func (s *Service) Client() *Client              { return s.client }
 
+// startBG spawns a lifecycle-tracked goroutine cleanly; returns false if Service is closing,
+// preventing WaitGroup Add/Wait race panics during graceful shutdown.
+func (s *Service) startBG(fn func()) bool {
+	s.bgMu.Lock()
+	if s.closing {
+		s.bgMu.Unlock()
+		return false
+	}
+	s.bgWg.Add(1)
+	s.bgMu.Unlock()
+	go func() {
+		defer s.bgWg.Done()
+		fn()
+	}()
+	return true
+}
+
 func (s *Service) Close() {
+	s.bgMu.Lock()
+	s.closing = true
 	if s.stopCancel != nil {
 		s.stopCancel()
 	}
+	s.bgMu.Unlock()
 	s.bgWg.Wait()
 	if s.client != nil {
 		s.client.CloseIdleConnections()
@@ -270,7 +297,7 @@ func (s *Service) StatusFor(rawCode string) ItemStatusView {
 func (s *Service) StatusBatch(codes []string) map[string]ItemStatusView {
 	cfg := s.cfgMgr.Get()
 	pub := cfg.EffectivePublicURL()
-	hits := s.store.LookupBatch(codes)
+	hits := s.store.LookupBatchLight(codes)
 	out := make(map[string]ItemStatusView, len(hits))
 	for code, rec := range hits {
 		srvID := rec.ServerID
@@ -303,7 +330,8 @@ func (s *Service) getPrewarmed(code string) (*ScrapedWork, bool) {
 }
 
 func (s *Service) setPrewarmed(code string, work *ScrapedWork, elapsedMs int64) {
-	if work == nil {
+	// Never cache bare fallback placeholders (e.g. from canceled/transient failed scrapes) for 10 minutes!
+	if work == nil || work.Source == "" || work.Source == "fallback" {
 		return
 	}
 	canon := media.CanonicalCodeKey(code)
@@ -353,7 +381,7 @@ func (s *Service) Prewarm(ctx context.Context, rawCode string, hints *WorkHints,
 		s.ensureBucketDirsOnce(cfg.StrmLocalDir)
 	}
 
-	// 2. Warm MTT metadata + trailer URL (singleflight deduplicated)
+	// 2. Warm MTT metadata + trailer URL (detached singleflight so one caller canceling never poisons others!)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -361,13 +389,21 @@ func (s *Service) Prewarm(ctx context.Context, rawCode string, hints *WorkHints,
 			work = cached
 			return
 		}
-		v, _, _ := s.sf.Do("prewarm:"+media.CanonicalCodeKey(code), func() (any, error) {
-			w := s.scrapeWorkMetadata(ctx, code, hints)
-			s.setPrewarmed(code, w, time.Since(started).Milliseconds())
+		sfCh := s.sf.DoChan("prewarm:"+media.CanonicalCodeKey(code), func() (any, error) {
+			sfCtx, sfCancel := context.WithTimeout(s.stopCtx, 12*time.Second)
+			defer sfCancel()
+			w := s.scrapeWorkMetadata(sfCtx, code, hints)
+			if sfCtx.Err() == nil {
+				s.setPrewarmed(code, w, time.Since(started).Milliseconds())
+			}
 			return w, nil
 		})
-		if w, ok := v.(*ScrapedWork); ok {
-			work = w
+		select {
+		case res := <-sfCh:
+			if w, ok := res.Val.(*ScrapedWork); ok {
+				work = w
+			}
+		case <-ctx.Done():
 		}
 	}()
 
@@ -419,10 +455,15 @@ func (s *Service) StartPreStageAsync(jobID, rawCode string, hints *WorkHints, fo
 	s.stageChans[canon] = doneCh
 	s.stageMu.Unlock()
 
-	s.bgWg.Add(1)
-	go func() {
-		defer s.bgWg.Done()
-		defer close(doneCh)
+	if !s.startBG(func() {
+		defer func() {
+			close(doneCh)
+			s.stageMu.Lock()
+			if s.stageChans[canon] == doneCh {
+				delete(s.stageChans, canon)
+			}
+			s.stageMu.Unlock()
+		}()
 		if prev != nil {
 			select {
 			case <-prev:
@@ -433,7 +474,14 @@ func (s *Service) StartPreStageAsync(jobID, rawCode string, hints *WorkHints, fo
 		ctx, cancel := context.WithTimeout(s.stopCtx, 45*time.Second)
 		defer cancel()
 		s.runPreStage(ctx, jobID, code, hints, forceRescrape, updateFn)
-	}()
+	}) {
+		close(doneCh)
+		s.stageMu.Lock()
+		if s.stageChans[canon] == doneCh {
+			delete(s.stageChans, canon)
+		}
+		s.stageMu.Unlock()
+	}
 }
 
 func (s *Service) waitPreStage(ctx context.Context, code string) {
@@ -552,11 +600,17 @@ func (s *Service) FinalizeAfterPush(ctx context.Context, jobID, rawCode string, 
 
 	// Wait for concurrent PreStage goroutine (usually already finished while 115 was running!)
 	s.waitPreStage(ctx, code)
+	if ctx.Err() != nil {
+		return
+	}
 
 	// If this was a slow suspended job that resumed after server restart, ensure NFO/assets exist now!
 	if _, localDir, err := LocalWorkDir(cfg.StrmLocalDir, code); err == nil {
 		if cfg.WriteNFO && !fileExistsNonEmpty(filepath.Join(localDir, "movie.nfo")) {
 			_, _, _ = s.runPreStage(ctx, jobID, code, nil, false, updateFn)
+			if ctx.Err() != nil {
+				return
+			}
 		}
 	}
 
@@ -657,9 +711,16 @@ func (s *Service) FinalizeAfterPush(ctx context.Context, jobID, rawCode string, 
 // prior to movie.nfo/artwork landing, then triggers O(1) Emby scan & background MediaInfo probe.
 func (s *Service) IngestFromLibraryAsync(jobID, rawCode string, items []media.Item, hints *WorkHints, forceRescrape bool, playBaseOverride string, updateFn JobStatusUpdater, onDone func(ok bool, errMsg string)) {
 	code := media.NormalizeCode(rawCode)
-	s.bgWg.Add(1)
-	go func() {
-		defer s.bgWg.Done()
+	if !s.startBG(func() {
+		select {
+		case s.ingestSem <- struct{}{}:
+			defer func() { <-s.ingestSem }()
+		case <-s.stopCtx.Done():
+			if onDone != nil {
+				onDone(false, "服务正在关闭")
+			}
+			return
+		}
 		started := time.Now()
 		ctx, cancel := context.WithTimeout(s.stopCtx, 60*time.Second)
 		defer cancel()
@@ -682,8 +743,14 @@ func (s *Service) IngestFromLibraryAsync(jobID, rawCode string, items []media.It
 		s.prewarmEmby302(items)
 
 		// Complete PreStage (MTT scrape + movie.nfo + parallel artwork + trailer) BEFORE dropping .strm,
-		// preventing Emby's 2s inotify monitor from scanning an empty .strm and writing a blank <CODE>.nfo.
+		// preventing Emby's inotify monitor from scanning an empty .strm and writing a blank <CODE>.nfo.
 		stageWork, _, _ := s.runPreStage(ctx, jobID, code, hints, forceRescrape, updateFn)
+		if ctx.Err() != nil {
+			if onDone != nil {
+				onDone(false, "Emby 入库已取消或超时")
+			}
+			return
+		}
 		_, writtenFiles, strmErr := WriteSTRMFiles(cfg.StrmLocalDir, code, items, playBase)
 
 		if strmErr != nil {
@@ -782,15 +849,23 @@ func (s *Service) IngestFromLibraryAsync(jobID, rawCode string, items []media.It
 		if cfg.ExtractMediaInfo && itemID != "" && mediaInfoLabel == "" {
 			s.probeMediaInfoAsync(jobID, code, itemID, srvID, embyURL, cfg, updateFn)
 		}
-	}()
+	}) {
+		if onDone != nil {
+			onDone(false, "服务正在关闭")
+		}
+	}
 }
 
 // probeMediaInfoAsync triggers Emby native PlaybackInfo in the background so video/audio codecs,
 // resolution, bitrate, and duration are persisted in Emby's DB before the user ever clicks Play!
 func (s *Service) probeMediaInfoAsync(jobID, code, itemID, serverID, embyURL string, cfg Config, updateFn JobStatusUpdater) {
-	s.bgWg.Add(1)
-	go func() {
-		defer s.bgWg.Done()
+	s.startBG(func() {
+		select {
+		case s.probeSem <- struct{}{}:
+			defer func() { <-s.probeSem }()
+		case <-s.stopCtx.Done():
+			return
+		}
 		ctx, cancel := context.WithTimeout(s.stopCtx, 25*time.Second)
 		defer cancel()
 		sum, err := s.client.ProbeMediaInfo(ctx, cfg.ServerURL, cfg.APIKey, itemID)
@@ -814,10 +889,11 @@ func (s *Service) probeMediaInfoAsync(jobID, code, itemID, serverID, embyURL str
 		if updateFn != nil {
 			updateFn(jobID, "ready", itemID, embyURL, msg)
 		}
-	}()
+	})
 }
 
-// ExtractMissingMediaInfo probes all Emby movies in the configured library that lack MediaStreams.
+// ExtractMissingMediaInfo probes Emby movies lacking MediaStreams with bounded concurrency (3 workers)
+// and batches any skipped-item metadata backfills into a single SQLite transaction.
 func (s *Service) ExtractMissingMediaInfo(ctx context.Context, limit int) (probed int, skipped int, failed int, elapsedMs int64, err error) {
 	started := time.Now()
 	cfg := s.cfgMgr.Get()
@@ -831,45 +907,89 @@ func (s *Service) ExtractMissingMediaInfo(ctx context.Context, limit int) (probe
 	if err != nil {
 		return 0, 0, 0, time.Since(started).Milliseconds(), err
 	}
+
+	var toProbe []EmbyMovieItem
+	var skipBackfills []ItemRecord
 	for i := range movies {
-		if ctx.Err() != nil {
-			break
-		}
 		m := &movies[i]
 		if existing := SummarizeMovieMediaStreams(m); existing != "" {
 			skipped++
 			if code := extractMovieCode(m); code != "" {
-				_ = s.store.Upsert(ItemRecord{
-					Code:       code,
-					EmbyItemID: m.ID,
-					ServerID:   m.ServerID,
-					MediaInfo:  existing,
-					Status:     "ready",
-				})
+				if prev, ok := s.store.Get(code); !ok || prev.EmbyItemID != m.ID || prev.MediaInfo != existing {
+					skipBackfills = append(skipBackfills, ItemRecord{
+						Code:       code,
+						EmbyItemID: m.ID,
+						ServerID:   m.ServerID,
+						MediaInfo:  existing,
+						Status:     "ready",
+					})
+				}
 			}
 			continue
 		}
-		if probed+failed >= limit {
-			break
+		if len(toProbe) < limit {
+			toProbe = append(toProbe, *m)
 		}
-		pCtx, pCancel := context.WithTimeout(ctx, 25*time.Second)
-		sum, pErr := s.client.ProbeMediaInfo(pCtx, cfg.ServerURL, cfg.APIKey, m.ID)
-		pCancel()
-		if pErr != nil || sum == nil {
-			failed++
-			continue
-		}
-		probed++
-		if code := extractMovieCode(m); code != "" {
-			_ = s.store.Upsert(ItemRecord{
-				Code:       code,
-				EmbyItemID: m.ID,
-				ServerID:   m.ServerID,
-				MediaInfo:  sum.Label(),
-				Title:      m.Name,
-				Status:     "ready",
-			})
-		}
+	}
+	if len(skipBackfills) > 0 {
+		_ = s.store.UpsertBatch(skipBackfills)
+	}
+	if len(toProbe) == 0 {
+		return 0, skipped, 0, time.Since(started).Milliseconds(), nil
+	}
+
+	const workers = 3
+	jobsCh := make(chan EmbyMovieItem, len(toProbe))
+	for _, m := range toProbe {
+		jobsCh <- m
+	}
+	close(jobsCh)
+
+	var (
+		wg            sync.WaitGroup
+		resMu         sync.Mutex
+		probedRecords []ItemRecord
+	)
+	workerCount := workers
+	if len(toProbe) < workerCount {
+		workerCount = len(toProbe)
+	}
+	for w := 0; w < workerCount; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for m := range jobsCh {
+				if ctx.Err() != nil {
+					return
+				}
+				pCtx, pCancel := context.WithTimeout(ctx, 25*time.Second)
+				sum, pErr := s.client.ProbeMediaInfo(pCtx, cfg.ServerURL, cfg.APIKey, m.ID)
+				pCancel()
+				if pErr != nil || sum == nil {
+					resMu.Lock()
+					failed++
+					resMu.Unlock()
+					continue
+				}
+				resMu.Lock()
+				probed++
+				if code := extractMovieCode(&m); code != "" {
+					probedRecords = append(probedRecords, ItemRecord{
+						Code:       code,
+						EmbyItemID: m.ID,
+						ServerID:   m.ServerID,
+						MediaInfo:  sum.Label(),
+						Title:      m.Name,
+						Status:     "ready",
+					})
+				}
+				resMu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if len(probedRecords) > 0 {
+		_ = s.store.UpsertBatch(probedRecords)
 	}
 	return probed, skipped, failed, time.Since(started).Milliseconds(), nil
 }
@@ -891,22 +1011,39 @@ func extractMovieCode(m *EmbyMovieItem) string {
 func (s *Service) triggerScanAndLocate(ctx context.Context, cfg Config, code, embyDir string, embyPaths []string) (*EmbyMovieItem, error) {
 	notifyErr := s.client.NotifyPathUpdated(ctx, cfg.ServerURL, cfg.APIKey, embyPaths)
 
-	// Fast poll for O(1) Library/Media/Updated completion (~2.1s when MonitorDelay=2)
+	// Progressive backoff polling using O(1) DateCreated + Path lookup (avoids hammering Emby with SearchTerm)
 	pollUntil := func(dur time.Duration) *EmbyMovieItem {
 		deadline := time.Now().Add(dur)
+		delays := []time.Duration{250 * time.Millisecond, 350 * time.Millisecond, 500 * time.Millisecond, 750 * time.Millisecond, 1000 * time.Millisecond}
+		attempt := 0
 		for time.Now().Before(deadline) {
 			if ctx.Err() != nil {
 				return nil
 			}
-			if it, err := s.client.FindMovieByCode(ctx, cfg.ServerURL, cfg.APIKey, code, embyDir, embyPaths...); err == nil && it != nil {
+			if it, err := s.client.FindMovieByCodeFast(ctx, cfg.ServerURL, cfg.APIKey, code, embyDir, embyPaths...); err == nil && it != nil {
 				return it
 			}
-			timer := time.NewTimer(180 * time.Millisecond)
+			wait := delays[len(delays)-1]
+			if attempt < len(delays) {
+				wait = delays[attempt]
+			}
+			attempt++
+			if rem := time.Until(deadline); rem <= 0 {
+				break
+			} else if wait > rem {
+				wait = rem
+			}
+			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
 				return nil
 			case <-timer.C:
+			}
+		}
+		if ctx.Err() == nil {
+			if it, err := s.client.FindMovieByCode(ctx, cfg.ServerURL, cfg.APIKey, code, embyDir, embyPaths...); err == nil && it != nil {
+				return it
 			}
 		}
 		return nil
@@ -931,7 +1068,7 @@ func (s *Service) triggerScanAndLocate(ctx context.Context, cfg Config, code, em
 	return nil, nil
 }
 
-// SyncFromEmby pulls all Movies from Emby and populates SQLite emby_items for instant JavDB status badges.
+// SyncFromEmby pulls all Movies from Emby and populates SQLite emby_items in a single batch transaction.
 func (s *Service) SyncFromEmby(ctx context.Context) (*SyncResult, error) {
 	started := time.Now()
 	cfg := s.cfgMgr.Get()
@@ -942,15 +1079,10 @@ func (s *Service) SyncFromEmby(ctx context.Context) (*SyncResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	matched := 0
-	for _, m := range movies {
-		code := media.ExtractCode(path.Base(strings.ReplaceAll(m.Path, `\`, "/")))
-		if code == "" {
-			code = media.ExtractCode(path.Base(path.Dir(strings.ReplaceAll(m.Path, `\`, "/"))))
-		}
-		if code == "" {
-			code = media.ExtractCode(m.Name)
-		}
+	batch := make([]ItemRecord, 0, len(movies))
+	for i := range movies {
+		m := &movies[i]
+		code := extractMovieCode(m)
 		if code == "" {
 			continue
 		}
@@ -958,20 +1090,24 @@ func (s *Service) SyncFromEmby(ctx context.Context) (*SyncResult, error) {
 		if srvID == "" {
 			srvID = cfg.ServerID
 		}
-		_ = s.store.Upsert(ItemRecord{
+		batch = append(batch, ItemRecord{
 			Code:       code,
 			EmbyItemID: m.ID,
 			ServerID:   srvID,
 			StrmDir:    path.Dir(strings.ReplaceAll(m.Path, `\`, "/")),
 			Title:      m.Name,
-			MediaInfo:  SummarizeMovieMediaStreams(&m),
+			MediaInfo:  SummarizeMovieMediaStreams(m),
 			Status:     "ready",
 		})
-		matched++
+	}
+	if len(batch) > 0 {
+		if err := s.store.UpsertBatch(batch); err != nil {
+			return nil, err
+		}
 	}
 	return &SyncResult{
 		Scanned:   len(movies),
-		Matched:   matched,
+		Matched:   len(batch),
 		ElapsedMs: time.Since(started).Milliseconds(),
 	}, nil
 }

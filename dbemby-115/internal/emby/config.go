@@ -253,7 +253,8 @@ func (m *ConfigManager) OnChange(fn func(Config)) {
 
 func (m *ConfigManager) Update(patch ConfigPatch) (Config, error) {
 	m.mu.Lock()
-	next := m.current
+	prev := m.current
+	next := prev
 	oldScheme, oldHost := normalizeURLOrigin(next.ServerURL)
 	if patch.Enabled != nil {
 		next.Enabled = *patch.Enabled
@@ -266,7 +267,7 @@ func (m *ConfigManager) Update(patch ConfigPatch) (Config, error) {
 			norm := normalizeHTTPURL(v)
 			if norm == "" {
 				m.mu.Unlock()
-				return m.current, fmt.Errorf("emby serverUrl 必须是有效的 http/https 地址")
+				return prev, fmt.Errorf("emby serverUrl 必须是有效的 http/https 地址")
 			}
 			next.ServerURL = norm
 		}
@@ -279,7 +280,7 @@ func (m *ConfigManager) Update(patch ConfigPatch) (Config, error) {
 			norm := normalizeHTTPURL(v)
 			if norm == "" {
 				m.mu.Unlock()
-				return m.current, fmt.Errorf("emby publicUrl 必须是有效的 http/https 地址")
+				return prev, fmt.Errorf("emby publicUrl 必须是有效的 http/https 地址")
 			}
 			next.PublicURL = norm
 		}
@@ -292,7 +293,7 @@ func (m *ConfigManager) Update(patch ConfigPatch) (Config, error) {
 			norm := normalizeHTTPURL(v)
 			if norm == "" {
 				m.mu.Unlock()
-				return m.current, fmt.Errorf("playBaseUrl 必须是有效的 http/https 地址")
+				return prev, fmt.Errorf("playBaseUrl 必须是有效的 http/https 地址")
 			}
 			next.PlayBaseURL = norm
 		}
@@ -352,11 +353,11 @@ func (m *ConfigManager) Update(patch ConfigPatch) (Config, error) {
 		raw, err := json.Marshal(next)
 		if err != nil {
 			m.mu.Unlock()
-			return m.current, err
+			return prev, err
 		}
 		if err := m.store.SetMeta(metaKeyEmbyConfig, string(raw)); err != nil {
 			m.mu.Unlock()
-			return m.current, err
+			return prev, err
 		}
 	}
 	m.current = next

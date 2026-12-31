@@ -35,7 +35,7 @@ import (
 	"dbemby-115/internal/translate"
 )
 
-const Version = "1.8.1"
+const Version = "1.8.2"
 
 const metaKeyAPIToken = "api_token_v1"
 
@@ -220,6 +220,9 @@ func (s *Server) Emby() *emby.Service { return s.emby }
 // Close stops background server workers such as the playlog retention scheduler and metadata crawler.
 func (s *Server) Close() {
 	s.BeginShutdown()
+	if s.resolver != nil {
+		s.resolver.Close()
+	}
 	if s.emby != nil {
 		s.emby.Close()
 	}

@@ -148,71 +148,74 @@ func (s *Store) Get(rawCode string) (ItemRecord, bool) {
 	return rec, true
 }
 
-func (s *Store) LookupBatch(codes []string) map[string]ItemRecord {
-	out := make(map[string]ItemRecord, len(codes))
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+type codeLookupPair struct {
+	norm  string
+	canon string
+}
+
+func normalizeBatchCodes(codes []string) []codeLookupPair {
+	pairs := make([]codeLookupPair, 0, len(codes))
 	for _, raw := range codes {
 		norm := media.NormalizeCode(raw)
 		canon := media.CanonicalCodeKey(norm)
-		if canon == "" {
-			continue
+		if canon != "" {
+			pairs = append(pairs, codeLookupPair{norm: norm, canon: canon})
 		}
-		if rec, ok := s.byCanon[canon]; ok {
+	}
+	return pairs
+}
+
+func (s *Store) LookupBatch(codes []string) map[string]ItemRecord {
+	pairs := normalizeBatchCodes(codes)
+	out := make(map[string]ItemRecord, len(pairs))
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, p := range pairs {
+		if rec, ok := s.byCanon[p.canon]; ok {
 			if len(rec.StrmFiles) > 0 {
 				rec.StrmFiles = append([]string(nil), rec.StrmFiles...)
 			}
-			out[norm] = rec
+			out[p.norm] = rec
 		}
 	}
 	return out
 }
 
-func (s *Store) Upsert(rec ItemRecord) error {
-	norm := media.NormalizeCode(rec.Code)
-	if norm == "" {
-		return nil
-	}
-	rec.Code = norm
-	if rec.UpdatedAt == 0 {
-		rec.UpdatedAt = time.Now().UnixMilli()
-	}
-	if rec.Status == "" {
-		rec.Status = "ready"
-	}
-	filesJSON, _ := json.Marshal(rec.StrmFiles)
-	if len(filesJSON) == 0 {
-		filesJSON = []byte("[]")
-	}
-
-	if s.db != nil {
-		s.writeMu.Lock()
-		_, err := s.db.Exec(`
-			INSERT INTO emby_items (code, emby_item_id, server_id, strm_dir, strm_files_json, trailer_url, title, scraped_source, media_info, status, error_msg, last_elapsed_ms, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(code) DO UPDATE SET
-				emby_item_id = CASE WHEN excluded.emby_item_id <> '' THEN excluded.emby_item_id ELSE emby_items.emby_item_id END,
-				server_id = CASE WHEN excluded.server_id <> '' THEN excluded.server_id ELSE emby_items.server_id END,
-				strm_dir = CASE WHEN excluded.strm_dir <> '' THEN excluded.strm_dir ELSE emby_items.strm_dir END,
-				strm_files_json = CASE WHEN excluded.strm_files_json <> '[]' THEN excluded.strm_files_json ELSE emby_items.strm_files_json END,
-				trailer_url = CASE WHEN excluded.trailer_url <> '' THEN excluded.trailer_url ELSE emby_items.trailer_url END,
-				title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE emby_items.title END,
-				scraped_source = CASE WHEN excluded.scraped_source <> '' THEN excluded.scraped_source ELSE emby_items.scraped_source END,
-				media_info = CASE WHEN excluded.media_info <> '' THEN excluded.media_info ELSE emby_items.media_info END,
-				status = excluded.status,
-				error_msg = excluded.error_msg,
-				last_elapsed_ms = CASE WHEN excluded.last_elapsed_ms > 0 THEN excluded.last_elapsed_ms ELSE emby_items.last_elapsed_ms END,
-				updated_at = excluded.updated_at
-		`, rec.Code, rec.EmbyItemID, rec.ServerID, rec.StrmDir, string(filesJSON), rec.TrailerURL, rec.Title, rec.ScrapedSource, rec.MediaInfo, rec.Status, rec.ErrorMessage, rec.LastElapsedMs, rec.UpdatedAt)
-		s.writeMu.Unlock()
-		if err != nil {
-			return err
+// LookupBatchLight returns status fields without cloning StrmFiles (fast path for StatusBatch).
+func (s *Store) LookupBatchLight(codes []string) map[string]ItemRecord {
+	pairs := normalizeBatchCodes(codes)
+	out := make(map[string]ItemRecord, len(pairs))
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, p := range pairs {
+		if rec, ok := s.byCanon[p.canon]; ok {
+			rec.StrmFiles = nil
+			out[p.norm] = rec
 		}
 	}
+	return out
+}
 
-	canon := media.CanonicalCodeKey(norm)
-	s.mu.Lock()
-	if prev, ok := s.byCanon[canon]; ok {
+const embyUpsertSQL = `
+	INSERT INTO emby_items (code, emby_item_id, server_id, strm_dir, strm_files_json, trailer_url, title, scraped_source, media_info, status, error_msg, last_elapsed_ms, updated_at)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(code) DO UPDATE SET
+		emby_item_id = CASE WHEN excluded.emby_item_id <> '' THEN excluded.emby_item_id ELSE emby_items.emby_item_id END,
+		server_id = CASE WHEN excluded.server_id <> '' THEN excluded.server_id ELSE emby_items.server_id END,
+		strm_dir = CASE WHEN excluded.strm_dir <> '' THEN excluded.strm_dir ELSE emby_items.strm_dir END,
+		strm_files_json = CASE WHEN excluded.strm_files_json <> '[]' THEN excluded.strm_files_json ELSE emby_items.strm_files_json END,
+		trailer_url = CASE WHEN excluded.trailer_url <> '' THEN excluded.trailer_url ELSE emby_items.trailer_url END,
+		title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE emby_items.title END,
+		scraped_source = CASE WHEN excluded.scraped_source <> '' THEN excluded.scraped_source ELSE emby_items.scraped_source END,
+		media_info = CASE WHEN excluded.media_info <> '' THEN excluded.media_info ELSE emby_items.media_info END,
+		status = excluded.status,
+		error_msg = excluded.error_msg,
+		last_elapsed_ms = CASE WHEN excluded.last_elapsed_ms > 0 THEN excluded.last_elapsed_ms ELSE emby_items.last_elapsed_ms END,
+		updated_at = excluded.updated_at
+`
+
+func mergeRecordIntoRAMLocked(byCanon map[string]ItemRecord, canon string, rec ItemRecord) {
+	if prev, ok := byCanon[canon]; ok {
 		if rec.EmbyItemID == "" {
 			rec.EmbyItemID = prev.EmbyItemID
 		}
@@ -241,7 +244,119 @@ func (s *Store) Upsert(rec ItemRecord) error {
 			rec.LastElapsedMs = prev.LastElapsedMs
 		}
 	}
-	s.byCanon[canon] = rec
+	byCanon[canon] = rec
+}
+
+func (s *Store) Upsert(rec ItemRecord) error {
+	norm := media.NormalizeCode(rec.Code)
+	if norm == "" {
+		return nil
+	}
+	rec.Code = norm
+	if rec.UpdatedAt == 0 {
+		rec.UpdatedAt = time.Now().UnixMilli()
+	}
+	if rec.Status == "" {
+		rec.Status = "ready"
+	}
+	if len(rec.StrmFiles) > 0 {
+		rec.StrmFiles = append([]string(nil), rec.StrmFiles...)
+	}
+	filesJSON, _ := json.Marshal(rec.StrmFiles)
+	if len(filesJSON) == 0 {
+		filesJSON = []byte("[]")
+	}
+
+	// Keep writeMu across SQLite commit + brief RAM update so DB & RAM stay strictly linearizable.
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.db != nil {
+		if _, err := s.db.Exec(embyUpsertSQL,
+			rec.Code, rec.EmbyItemID, rec.ServerID, rec.StrmDir, string(filesJSON),
+			rec.TrailerURL, rec.Title, rec.ScrapedSource, rec.MediaInfo,
+			rec.Status, rec.ErrorMessage, rec.LastElapsedMs, rec.UpdatedAt,
+		); err != nil {
+			return err
+		}
+	}
+	canon := media.CanonicalCodeKey(norm)
+	s.mu.Lock()
+	mergeRecordIntoRAMLocked(s.byCanon, canon, rec)
+	s.mu.Unlock()
+	return nil
+}
+
+// UpsertBatch persists many ItemRecords in a single SQLite transaction + one RAM lock acquisition.
+func (s *Store) UpsertBatch(records []ItemRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+	now := time.Now().UnixMilli()
+	type preparedRec struct {
+		rec       ItemRecord
+		canon     string
+		filesJSON string
+	}
+	prepped := make([]preparedRec, 0, len(records))
+	for _, rec := range records {
+		norm := media.NormalizeCode(rec.Code)
+		canon := media.CanonicalCodeKey(norm)
+		if norm == "" || canon == "" {
+			continue
+		}
+		rec.Code = norm
+		if rec.UpdatedAt == 0 {
+			rec.UpdatedAt = now
+		}
+		if rec.Status == "" {
+			rec.Status = "ready"
+		}
+		if len(rec.StrmFiles) > 0 {
+			rec.StrmFiles = append([]string(nil), rec.StrmFiles...)
+		}
+		fj, _ := json.Marshal(rec.StrmFiles)
+		if len(fj) == 0 {
+			fj = []byte("[]")
+		}
+		prepped = append(prepped, preparedRec{rec: rec, canon: canon, filesJSON: string(fj)})
+	}
+	if len(prepped) == 0 {
+		return nil
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.db != nil {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		stmt, err := tx.Prepare(embyUpsertSQL)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		for _, p := range prepped {
+			r := p.rec
+			if _, err := stmt.Exec(
+				r.Code, r.EmbyItemID, r.ServerID, r.StrmDir, p.filesJSON,
+				r.TrailerURL, r.Title, r.ScrapedSource, r.MediaInfo,
+				r.Status, r.ErrorMessage, r.LastElapsedMs, r.UpdatedAt,
+			); err != nil {
+				_ = stmt.Close()
+				_ = tx.Rollback()
+				return err
+			}
+		}
+		_ = stmt.Close()
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	for _, p := range prepped {
+		mergeRecordIntoRAMLocked(s.byCanon, p.canon, p.rec)
+	}
 	s.mu.Unlock()
 	return nil
 }
@@ -252,20 +367,23 @@ func (s *Store) Delete(rawCode string) error {
 	if canon == "" {
 		return nil
 	}
-	s.mu.Lock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	s.mu.RLock()
 	prev, ok := s.byCanon[canon]
-	delete(s.byCanon, canon)
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	if s.db != nil {
 		delCode := norm
 		if ok && prev.Code != "" {
 			delCode = prev.Code
 		}
-		s.writeMu.Lock()
-		_, err := s.db.Exec(`DELETE FROM emby_items WHERE code = ?`, delCode)
-		s.writeMu.Unlock()
-		return err
+		if _, err := s.db.Exec(`DELETE FROM emby_items WHERE code = ?`, delCode); err != nil {
+			return err
+		}
 	}
+	s.mu.Lock()
+	delete(s.byCanon, canon)
+	s.mu.Unlock()
 	return nil
 }
 

@@ -368,29 +368,33 @@ func (s *Server) handleEmbyIngest(w http.ResponseWriter, r *http.Request) {
 	existingItems := s.store.LookupByCode(code)
 	if len(existingItems) > 0 {
 		var job *push.Job
+		var deduped bool
 		var err error
 		if s.queue != nil {
-			job, err = s.queue.CreateEmbyOnlyJob(code, existingItems)
+			job, deduped, err = s.queue.CreateEmbyOnlyJob(code, existingItems)
 			if err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 				return
 			}
 		}
-		jobID := ""
-		var updateFn emby.JobStatusUpdater
-		var doneFn func(bool, string)
-		if job != nil && s.queue != nil {
-			jobID = job.ID
-			updateFn = s.queue.UpdateJobEmby
-			doneFn = func(ok bool, errMsg string) {
-				s.queue.FinishEmbyOnlyJob(jobID, ok, errMsg)
+		if !deduped {
+			jobID := ""
+			var updateFn emby.JobStatusUpdater
+			var doneFn func(bool, string)
+			if job != nil && s.queue != nil {
+				jobID = job.ID
+				updateFn = s.queue.UpdateJobEmby
+				doneFn = func(ok bool, errMsg string) {
+					s.queue.FinishEmbyOnlyJob(jobID, ok, errMsg)
+				}
 			}
+			s.emby.IngestFromLibraryAsync(jobID, code, existingItems, body.Hints, body.ForceRescrape, base, updateFn, doneFn)
 		}
-		s.emby.IngestFromLibraryAsync(jobID, code, existingItems, body.Hints, body.ForceRescrape, base, updateFn, doneFn)
 		resp := map[string]any{
-			"ok":   true,
-			"mode": "library",
-			"code": code,
+			"ok":      true,
+			"mode":    "library",
+			"code":    code,
+			"deduped": deduped,
 		}
 		if s.queue != nil {
 			resp["rev"] = s.queue.Rev()

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavDB 助手（预告 / VR / 短评 / 115 / Emby）
 // @namespace    https://github.com/tionmon/dbemby
-// @version      1.8.1
+// @version      1.8.2
 // @description  JavDB 作品页与列表页增强：Emby 一键并发预刮削与 STRM 极速入库、详情页自动预热、全屏沉浸海报墙、自定义列表卡片与过滤、外挂字幕 115 直传、演员百科与跨设备收藏屏蔽、4 站稳定磁力聚合、预告片/VR、标题翻译与 302 极速起播。
 // @author       tionmon
 // @match        https://javdb.com/*
@@ -963,20 +963,33 @@
     serverRuntimeMeta.at = Date.now();
   }
 
+  let serverMetaInFlight = null;
+
   async function refreshServerMeta(baseUrl = "", { force = false } = {}) {
     const base = normalizeServerUrl(baseUrl || getConfig().serverUrl);
     if (!base) return serverRuntimeMeta;
     if (!force && serverRuntimeMeta.loaded && Date.now() - serverRuntimeMeta.at < 60000) {
       return serverRuntimeMeta;
     }
-    try {
-      const data = await dbembyServerJson(base, "", "/health", { timeout: 4000 });
-      applyHealthMeta(data);
-      if (typeof onServerMetaRefreshed === "function") onServerMetaRefreshed();
-    } catch (_) {
-      // keep previous defaults silently
+    if (!force && serverMetaInFlight && serverMetaInFlight.base === base) {
+      return serverMetaInFlight.promise;
     }
-    return serverRuntimeMeta;
+    const promise = (async () => {
+      try {
+        const data = await dbembyServerJson(base, "", "/health", { timeout: 4000 });
+        applyHealthMeta(data);
+        if (typeof onServerMetaRefreshed === "function") onServerMetaRefreshed();
+      } catch (_) {
+        // keep previous defaults silently
+      }
+      return serverRuntimeMeta;
+    })().finally(() => {
+      if (serverMetaInFlight && serverMetaInFlight.promise === promise) {
+        serverMetaInFlight = null;
+      }
+    });
+    serverMetaInFlight = { base, promise };
+    return promise;
   }
 
   async function searchAggregatedMagnets(code, { refresh = false, engines = [] } = {}) {
@@ -1740,8 +1753,9 @@
       background: #429e3c !important;
       border-color: #429e3c !important;
     }
-    .dbemby-card-btn.is-busy {
-      opacity: 0.35 !important;
+    .dbemby-card-btn.is-busy,
+    .dbemby-fab.is-busy {
+      opacity: 0.42 !important;
       pointer-events: none !important;
     }
     .dbemby-card-btn.is-in-library {
@@ -6664,7 +6678,12 @@
         hints: extractDetailPageHints(doc),
         at: Date.now(),
       };
-      cardMagnetsCache.set(key, entry);
+      if (entry.magnets.length > 0) {
+        cardMagnetsCache.set(key, entry);
+        if (cardMagnetsCache.size > 100) {
+          cardMagnetsCache.delete(cardMagnetsCache.keys().next().value);
+        }
+      }
       return entry;
     })().finally(() => {
       cardMagnetsInflight.delete(key);
@@ -7093,7 +7112,18 @@
     return false;
   }
 
+  let serverLongPollGen = 0;
+
+  function isEmbySyncPending(j) {
+    if (!j || !j.embySync || j.status !== "done") return false;
+    const st = String(j.embyStatus || "");
+    if (!st || st === "ready" || st === "error") return false;
+    if (j.finishedAt && Date.now() - Number(j.finishedAt) > 90000) return false;
+    return true;
+  }
+
   function abortServerLongPoll() {
+    serverLongPollGen += 1;
     serverLongPollRunning = false;
     if (serverLongPollHandle && typeof serverLongPollHandle.abort === "function") {
       try {
@@ -7885,7 +7915,7 @@
       if (job.status !== prevStatus || (!prevHadPlay && Boolean(playRec)) || (!prevEmbyUrl && Boolean(job.embyUrl))) {
         renderJobActions(job);
       }
-      if (job.status === "done") {
+      if (job.status === "done" && !isEmbySyncPending(job)) {
         if (prevStatus !== "done" || !job.fadeTimer) scheduleJobFade(job);
         if (prevStatus !== "done" && job.fromSuspended) {
           showToast(`${job.code} 后台离线完成并已入库，点击右侧即可播放`);
@@ -7950,7 +7980,7 @@
     let hasRunningOrQueued = false;
     let hasSuspended = false;
     for (const sj of list) {
-      if (sj.status === "queued" || sj.status === "running") hasRunningOrQueued = true;
+      if (sj.status === "queued" || sj.status === "running" || isEmbySyncPending(sj)) hasRunningOrQueued = true;
       if (sj.status === "suspended") hasSuspended = true;
       // Avoid duplicate card while an optimistic local card for the exact same code is still mid-submit
       const matchingSubmitting = pushJobs.find(
@@ -8015,7 +8045,7 @@
     activeServerBaseUrl = baseUrl;
     const needLongPoll = initialState
       ? initialState.hasRunningOrQueued
-      : pushJobs.some((j) => j.serverManaged && (j.status === "queued" || j.status === "running"));
+      : pushJobs.some((j) => j.serverManaged && (j.status === "queued" || j.status === "running" || isEmbySyncPending(j)));
     const needSuspendRefresh = initialState
       ? initialState.hasSuspended
       : pushJobs.some((j) => j.serverManaged && j.status === "suspended");
@@ -8054,10 +8084,11 @@
 
   async function runServerJobsLongPoll(baseUrl) {
     if (serverLongPollRunning || pageUnloading || document.hidden) return;
+    const myGen = ++serverLongPollGen;
     serverLongPollRunning = true;
     let consecutiveErrors = 0;
     try {
-      while (serverLongPollRunning && !pageUnloading && !document.hidden) {
+      while (myGen === serverLongPollGen && serverLongPollRunning && !pageUnloading && !document.hidden) {
         const cfg = getConfig();
         if (!cfg.token) break;
         const pollStart = Date.now();
@@ -8066,16 +8097,18 @@
           const data = await dbembyServerJson(baseUrl, cfg.token, qs, {
             timeout: 22000,
             onHandle: (h) => {
-              serverLongPollHandle = h;
+              if (myGen === serverLongPollGen) serverLongPollHandle = h;
+              else if (h && typeof h.abort === "function") { try { h.abort(); } catch (_) {} }
             },
           });
+          if (myGen !== serverLongPollGen) return;
           serverLongPollHandle = null;
           consecutiveErrors = 0;
           const st = applyServerJobsSnapshot(baseUrl, data.rev, data.jobs);
           broadcastServerJobsToOtherTabs(baseUrl, data.rev, data.jobs);
           const hasSubmitting = pushJobs.some((j) => j.serverManaged && j.submittingToServer);
           if (!st.hasRunningOrQueued && !hasSubmitting) {
-            serverLongPollRunning = false;
+            if (myGen === serverLongPollGen) serverLongPollRunning = false;
             if (st.hasSuspended) ensureServerJobsWatch(baseUrl, st);
             return;
           }
@@ -8084,17 +8117,21 @@
             await sleep(250);
           }
         } catch (_) {
+          if (myGen !== serverLongPollGen) return;
           serverLongPollHandle = null;
           if (!serverLongPollRunning || pageUnloading || document.hidden) return;
           consecutiveErrors += 1;
           // Bounded exponential backoff (max 20s) so transient restarts auto-recover instead of dying permanently.
           const backoffMs = Math.min(20000, 800 * Math.pow(2, Math.min(consecutiveErrors - 1, 5)));
           await sleep(backoffMs);
+          if (myGen !== serverLongPollGen) return;
         }
       }
     } finally {
-      serverLongPollHandle = null;
-      serverLongPollRunning = false;
+      if (myGen === serverLongPollGen) {
+        serverLongPollHandle = null;
+        serverLongPollRunning = false;
+      }
     }
   }
 
@@ -8133,15 +8170,15 @@
           }).catch(() => null);
           const [loadedEntry] = await Promise.all([magnetEntryPromise, prepare115Promise]);
           magnets = (loadedEntry && loadedEntry.magnets) || [];
-          if (!job.hints && loadedEntry && loadedEntry.hints) {
-            job.hints = loadedEntry.hints;
+          if (loadedEntry && loadedEntry.hints) {
+            job.hints = { ...loadedEntry.hints, ...(job.hints || {}) };
           }
         } else {
           appendJobLog(job, "正在读取作品磁力链接…", 14, { silentSave: true });
           const loadedEntry = await magnetEntryPromise;
           magnets = (loadedEntry && loadedEntry.magnets) || [];
-          if (!job.hints && loadedEntry && loadedEntry.hints) {
-            job.hints = loadedEntry.hints;
+          if (loadedEntry && loadedEntry.hints) {
+            job.hints = { ...loadedEntry.hints, ...(job.hints || {}) };
           }
         }
 
@@ -8203,12 +8240,16 @@
       }
       renderPushTrayChrome();
       ensureServerJobsWatch(baseUrl, {
-        hasRunningOrQueued: serverJob.status === "queued" || serverJob.status === "running",
+        hasRunningOrQueued: serverJob.status === "queued" || serverJob.status === "running" || isEmbySyncPending(serverJob),
         hasSuspended: serverJob.status === "suspended",
       });
     } catch (error) {
       job.submittingToServer = false;
       job.status = "error";
+      if (error && error.data && error.data.needsMagnet) {
+        job.missingMagnet = true;
+        if (typeof setPlayIndexCache === "function") setPlayIndexCache(job.code, null);
+      }
       job.errorMessage = error.message || String(error);
       appendJobLog(job, `错误：${job.errorMessage}`, Math.max(job.progress, 22), { silentSave: true });
       updateJobCardVisual(job);
@@ -8540,6 +8581,7 @@
   }
 
   async function handleDirectPlay(code, context = null, triggerButton = null) {
+    if (triggerButton && triggerButton.dataset.busy === "1") return;
     const targetCode = code || getPageCode();
     if (!targetCode) {
       showToast("没有识别到当前作品的番号", "error");
@@ -8916,17 +8958,20 @@
     } catch (_) {
       return;
     }
+    if (!codesEquivalent(getPageCode(), norm)) return;
     const lastAt = embyPrewarmCooldownMap.get(norm) || 0;
     if (Date.now() - lastAt < 90000) return;
-    embyPrewarmCooldownMap.set(norm, Date.now());
-    if (embyPrewarmCooldownMap.size > 120) {
-      embyPrewarmCooldownMap.delete(embyPrewarmCooldownMap.keys().next().value);
-    }
     const run = async () => {
       if (!serverRuntimeMeta.loaded) {
         await refreshServerMeta(base);
       }
       if (!serverRuntimeMeta.embyEnabled) return;
+      // Guard against Turbo/PJAX navigation while /health was in flight so we never attach Page B's hints to Page A!
+      if (!codesEquivalent(getPageCode(), norm)) return;
+      embyPrewarmCooldownMap.set(norm, Date.now());
+      if (embyPrewarmCooldownMap.size > 120) {
+        embyPrewarmCooldownMap.delete(embyPrewarmCooldownMap.keys().next().value);
+      }
       const hints = extractDetailPageHints();
       const res = await dbembyServerJson(base, cfg.token, "/api/emby/prewarm", {
         method: "POST",
@@ -8937,10 +8982,13 @@
         setEmbyStatusCache(norm, res.emby);
       }
     };
-    run().catch(() => {});
+    run().catch(() => {
+      embyPrewarmCooldownMap.delete(norm);
+    });
   }
 
   async function handleEmbyAction(code, context = null, triggerButton = null, event = null) {
+    if (triggerButton && triggerButton.dataset.busy === "1") return;
     const targetCode = code || getPageCode();
     if (!targetCode) {
       showToast("没有识别到当前作品的番号", "error");
@@ -8972,7 +9020,9 @@
     let speculativeMagnetPromise = null;
     if (!playEntry) {
       if (context && context.movieId) {
-        speculativeMagnetPromise = loadMagnetsForCard(context.movieId).catch(() => null);
+        speculativeMagnetPromise = loadMagnetsForCard(context.movieId)
+          .then((entry) => ({ ok: true, entry }))
+          .catch((error) => ({ ok: false, error }));
       }
       if (triggerButton) {
         triggerButton.dataset.busy = "1";
@@ -9059,10 +9109,19 @@
     let fetchError = "";
     try {
       if (context && context.movieId) {
-        const entry = (await speculativeMagnetPromise) || (await loadMagnetsForCard(context.movieId));
+        let entry = null;
+        if (speculativeMagnetPromise) {
+          const spec = await speculativeMagnetPromise;
+          if (!spec || !spec.ok) {
+            throw (spec && spec.error) || new Error("读取磁力链接失败");
+          }
+          entry = spec.entry;
+        } else {
+          entry = await loadMagnetsForCard(context.movieId);
+        }
         magnets = (entry && entry.magnets) || [];
-        if (!hints && entry && entry.hints) {
-          hints = entry.hints;
+        if (entry && entry.hints) {
+          hints = { ...entry.hints, ...(hints || {}) };
         }
       } else {
         magnets = getMagnets();
@@ -9238,15 +9297,17 @@
       }
       try {
         let magnets = [];
+        let hints = null;
         let notice = "";
         try {
           const entry = await loadMagnetsForCard(info.movieId);
           magnets = entry.magnets || [];
+          hints = entry.hints || null;
           if (!magnets.length) notice = "没有读取到磁力链接，可在下方手动粘贴 magnet / ed2k 链接。";
         } catch (error) {
           notice = `未能自动读取磁力链接：${error.message || error}。可在下方手动粘贴 magnet / ed2k 链接。`;
         }
-        open115Modal({ context: info, magnets, notice });
+        open115Modal({ context: info, magnets, hints, notice });
       } finally {
         if (button) {
           delete button.dataset.busy;
@@ -10399,6 +10460,7 @@
   }
 
   async function toggleCardTitleTranslation(card, code, btn = null) {
+    if (btn && btn.dataset.busy === "1") return;
     const nodes = prepareCardTitleNodes(card, code);
     if (!nodes) {
       showToast("此卡片没有可翻译的标题文本");
@@ -10430,6 +10492,9 @@
       const provider = String(res?.provider || serverRuntimeMeta.translateProvider || "google");
       if (!translated) throw new Error("译文为空");
       translationMemCache.set(key, { translated, provider });
+      if (translationMemCache.size > 1000) {
+        translationMemCache.delete(translationMemCache.keys().next().value);
+      }
       if (card.isConnected) applyCardTranslation(card, translated, provider);
     } catch (err) {
       showToast(`翻译失败：${err.message || err}`, "error");
@@ -10804,6 +10869,8 @@
     };
     window.addEventListener("resize", () => { cachedImmersiveKeepAt = 0; }, { passive: true });
     window.addEventListener("mousemove", (e) => {
+      const root = document.documentElement;
+      if (!root || !root.classList.contains("dbemby-immersive")) return;
       immersiveLastPointerY = e.clientY;
       immersivePendingEvent = e;
       if (immersiveMoveRaf) return;
@@ -10812,11 +10879,11 @@
         const ev = immersivePendingEvent;
         immersivePendingEvent = null;
         if (!ev) return;
-        const root = document.documentElement;
-        if (!root || !root.classList.contains("dbemby-immersive")) return;
+        const r = document.documentElement;
+        if (!r || !r.classList.contains("dbemby-immersive")) return;
         const vh = window.innerHeight || 0;
         const distBottom = vh - ev.clientY;
-        const isOpen = root.classList.contains("dbemby-imm-dock-open");
+        const isOpen = r.classList.contains("dbemby-imm-dock-open");
         const pop = document.getElementById("dbemby-layout-popover");
         const popOpen = Boolean(pop && !pop.hidden);
         const target = ev.target instanceof Element ? ev.target : null;
@@ -11507,10 +11574,20 @@
       syncControls();
     });
     colRange.addEventListener("input", () => {
+      const cols = Number(colRange.value);
+      colVal.textContent = `${cols} 列`;
+      document.documentElement.style.setProperty("--dbemby-card-columns", String(cols));
+    });
+    colRange.addEventListener("change", () => {
       saveConfig({ listCardColumns: Number(colRange.value) });
       syncControls();
     });
     widthRange.addEventListener("input", () => {
+      const pct = Number(widthRange.value);
+      widthVal.textContent = `${pct}%`;
+      document.documentElement.style.setProperty("--dbemby-page-width", `${pct}%`);
+    });
+    widthRange.addEventListener("change", () => {
       saveConfig({ listPageWidth: Number(widthRange.value) });
       syncControls();
     });
@@ -12051,7 +12128,15 @@
       if (card.closest(".dbemby-overlay")) continue;
       const info = getCardContext(card);
       const cached = info ? getCachedPlayRecord(info.code) : null;
-      const inLib = Boolean(cached && cached.found && cached.record);
+      let inLib = false;
+      if (cached) {
+        inLib = Boolean(cached.found && cached.record);
+      } else if (info && info.code) {
+        // Cache expired (>2m): preserve existing UI in-library state so hidden cards never pop back in,
+        // and silently re-queue a batched lookup to refresh smoothly!
+        inLib = Boolean(card.querySelector(".dbemby-card-btn.is-in-library"));
+        if (typeof scheduleBatchPlayLookup === "function") scheduleBatchPlayLookup(info.code);
+      }
       const hideByLib = Boolean(c.listHideInLibrary) && inLib;
       card.classList.toggle("dbemby-card-hidden-lib", hideByLib);
       if (hideByLib) hiddenLibCount += 1;

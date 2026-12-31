@@ -45,14 +45,22 @@ type Resolver struct {
 	observedUAs []string
 	embyProbeUA string
 	sf          singleflight.Group
+
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
+	prewarmSem chan struct{}
 }
 
 // NewResolver creates a direct PickCode+UA 302 resolver and loads persisted observed player UAs.
 func NewResolver(store *Store, client drive.DriveClient) *Resolver {
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	r := &Resolver{
-		store:  store,
-		client: client,
-		cache:  make(map[string]cachedRedirect),
+		store:      store,
+		client:     client,
+		cache:      make(map[string]cachedRedirect),
+		stopCtx:    stopCtx,
+		stopCancel: stopCancel,
+		prewarmSem: make(chan struct{}, 2),
 	}
 	if store != nil {
 		r.embyProbeUA = strings.TrimSpace(store.GetMeta(metaKeyEmbyProbeUA, ""))
@@ -78,6 +86,13 @@ func NewResolver(store *Store, client drive.DriveClient) *Resolver {
 		}
 	}
 	return r
+}
+
+// Close cancels any in-flight background 302 prewarms cleanly on server shutdown.
+func (r *Resolver) Close() {
+	if r != nil && r.stopCancel != nil {
+		r.stopCancel()
+	}
 }
 
 func cacheKey(pickCode, ua string) string {
@@ -133,6 +148,13 @@ func (r *Resolver) NotePlayerUA(ua string) {
 	}
 	low := strings.ToLower(clean)
 	if strings.HasPrefix(low, "lavf/") {
+		// Read-lock fast-path: 99.99% of Emby probes use the same Lavf UA -> zero write-lock contention!
+		r.mu.RLock()
+		same := r.embyProbeUA == clean
+		r.mu.RUnlock()
+		if same {
+			return
+		}
 		r.mu.Lock()
 		changed := r.embyProbeUA != clean
 		r.embyProbeUA = clean
@@ -144,6 +166,26 @@ func (r *Resolver) NotePlayerUA(ua string) {
 	}
 	looksProbe := strings.Contains(low, "python-urllib") || strings.Contains(low, "curl/") || strings.Contains(low, "healthcheck") || strings.Contains(low, "go-http-client")
 	isFallback := clean == "PotPlayer"
+
+	// Read-lock fast-path: avoid exclusive lock on hot /p/ 302 cache hits when primary UA is unchanged!
+	r.mu.RLock()
+	if looksProbe && len(r.observedUAs) > 0 {
+		r.mu.RUnlock()
+		return
+	}
+	if len(r.observedUAs) > 0 && r.observedUAs[0] == clean {
+		r.mu.RUnlock()
+		return
+	}
+	if isFallback {
+		for _, u := range r.observedUAs {
+			if u == clean {
+				r.mu.RUnlock()
+				return
+			}
+		}
+	}
+	r.mu.RUnlock()
 
 	r.mu.Lock()
 	if looksProbe && len(r.observedUAs) > 0 {
@@ -303,6 +345,33 @@ func (r *Resolver) Resolve(ctx context.Context, pickCode, ua string, recordUA bo
 	}
 }
 
+func (r *Resolver) isCachedWarm(pickCode, ua string) bool {
+	key := cacheKey(pickCode, ua)
+	r.mu.RLock()
+	entry, ok := r.cache[key]
+	r.mu.RUnlock()
+	return ok && entry.expiresAt.After(time.Now().Add(time.Minute))
+}
+
+func (r *Resolver) launchPrewarm(work func(ctx context.Context)) {
+	if r.stopCtx != nil && r.stopCtx.Err() != nil {
+		return
+	}
+	select {
+	case r.prewarmSem <- struct{}{}:
+		go func() {
+			defer func() { <-r.prewarmSem }()
+			baseCtx := r.stopCtx
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			work(baseCtx)
+		}()
+	default:
+		// Best-effort prewarm saturated: drop rather than piling up goroutines or starving live /p/ playback!
+	}
+}
+
 // PrewarmAsync warms ONLY the primary player UA + empty UA (used by Windows PotPlayer's 2nd connection)
 // sequentially so both PotPlayer probes hit 0ms cache without wasting extra 115 API quota!
 func (r *Resolver) PrewarmAsync(items []Item, explicitUA string) {
@@ -318,30 +387,33 @@ func (r *Resolver) PrewarmAsync(items []Item, explicitUA string) {
 	if len(targetUAs) == 0 {
 		return
 	}
-	// Windows PotPlayer follows up with an empty-UA request right after its primary UA request;
-	// prewarming "" right after primary makes BOTH requests 0ms HIT!
 	if strings.Contains(strings.ToLower(targetUAs[0]), "potplayer") {
 		targetUAs = append(targetUAs, "")
 	}
 	firstPC := items[0].PickCode
+	need := make([]string, 0, len(targetUAs))
+	for _, ua := range targetUAs {
+		if !r.isCachedWarm(firstPC, ua) {
+			need = append(need, ua)
+		}
+	}
+	if len(need) == 0 {
+		return
+	}
 
-	go func() {
-		for _, ua := range targetUAs {
-			key := cacheKey(firstPC, ua)
-			r.mu.RLock()
-			entry, ok := r.cache[key]
-			r.mu.RUnlock()
-			if ok && entry.expiresAt.After(time.Now().Add(time.Minute)) {
+	r.launchPrewarm(func(baseCtx context.Context) {
+		for _, ua := range need {
+			if baseCtx.Err() != nil || r.isCachedWarm(firstPC, ua) {
 				continue
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
 			_, _, err := r.Resolve(ctx, firstPC, ua, false)
 			cancel()
-			if err != nil {
+			if err != nil && baseCtx.Err() == nil {
 				log.Printf("prewarm(%s, %q) ignored: %v", firstPC, ua, err)
 			}
 		}
-	}()
+	})
 }
 
 // PrewarmForEmbyAsync warms 115 302 CDN links for the observed Emby ffprobe UA ("Lavf/...")
@@ -360,30 +432,26 @@ func (r *Resolver) PrewarmForEmbyAsync(items []Item) {
 	}
 	pickCodes := make([]string, 0, limit)
 	for i := 0; i < limit; i++ {
-		if pc := strings.TrimSpace(items[i].PickCode); pc != "" {
+		if pc := strings.TrimSpace(items[i].PickCode); pc != "" && !r.isCachedWarm(pc, ua) {
 			pickCodes = append(pickCodes, pc)
 		}
 	}
 	if len(pickCodes) == 0 {
 		return
 	}
-	go func() {
+	r.launchPrewarm(func(baseCtx context.Context) {
 		for _, pc := range pickCodes {
-			key := cacheKey(pc, ua)
-			r.mu.RLock()
-			entry, ok := r.cache[key]
-			r.mu.RUnlock()
-			if ok && entry.expiresAt.After(time.Now().Add(time.Minute)) {
+			if baseCtx.Err() != nil || r.isCachedWarm(pc, ua) {
 				continue
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			ctx, cancel := context.WithTimeout(baseCtx, 12*time.Second)
 			_, _, err := r.Resolve(ctx, pc, ua, false)
 			cancel()
-			if err != nil {
+			if err != nil && baseCtx.Err() == nil {
 				log.Printf("prewarm-emby(%s, %q) ignored: %v", pc, ua, err)
 			}
 		}
-	}()
+	})
 }
 
 // SyncResult describes the outcome of a full library sync from 115.

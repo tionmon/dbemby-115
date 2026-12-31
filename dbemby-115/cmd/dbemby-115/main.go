@@ -53,7 +53,6 @@ func main() {
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 	queue.Start(rootCtx)
-	defer queue.Stop()
 
 	// Periodically compact the SQLite WAL file so long-running daemons keep tiny disk footprint.
 	var bgWG sync.WaitGroup
@@ -75,6 +74,11 @@ func main() {
 
 	srv := server.New(cfg, client, store, resolver, queue)
 	defer srv.Close()
+	// LIFO shutdown order after <-shutdownDone:
+	// 1. queue.Stop() drains active push workers & onPlayReady Emby hooks FIRST,
+	// 2. srv.Close() closes Emby/MTT/Playlog/Resolver cleanly,
+	// 3. bgWG.Wait() & store.Close() run last.
+	defer queue.Stop()
 	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
 	httpServer := &http.Server{
 		Addr:              addr,

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sync/singleflight"
 
 	"dbemby-115/internal/drive"
 	"dbemby-115/internal/media"
@@ -81,15 +82,18 @@ type Queue struct {
 	suspendAfter time.Duration
 	suspendPoll  time.Duration
 
-	mu          sync.RWMutex
-	jobs        []*Job
-	rev         uint64
-	notifyCh    chan struct{}
-	prepared    map[string]preparedFolder
-	wakeupCh    chan struct{}
-	subMu       sync.RWMutex
-	subscribers map[chan Event]struct{}
-	onPlayReady func(job *Job, items []media.Item)
+	mu           sync.RWMutex
+	jobs         []*Job
+	rev          uint64
+	notifyCh     chan struct{}
+	prepared     map[string]preparedFolder
+	prepSF       singleflight.Group
+	wakeupCh     chan struct{}
+	subMu        sync.RWMutex
+	subscribers  map[chan Event]struct{}
+	onPlayReady  func(job *Job, items []media.Item)
+	persistMu    sync.Mutex
+	persistedRev map[string]uint64
 
 	stopOnce sync.Once
 	cancel   context.CancelFunc
@@ -117,6 +121,7 @@ func NewQueue(client drive.DriveClient, store *media.Store, resolver *media.Reso
 		prepared:     make(map[string]preparedFolder),
 		wakeupCh:     make(chan struct{}, 1),
 		subscribers:  make(map[chan Event]struct{}),
+		persistedRev: make(map[string]uint64),
 	}
 	q.restoreFromDB()
 	return q
@@ -196,44 +201,59 @@ func (q *Queue) PrepareFolder(ctx context.Context, rawCode, root string) (string
 	q.mu.RUnlock()
 
 	first := media.FirstLetterForCode(code)
-	cid, err := q.client.CreateFolderPath(ctx, "0", cleanRoot+"/"+first+"/"+code)
-	if err != nil {
-		return "", 0, err
-	}
-	var preExisting []drive.FileItem
-	if fc, ok := q.client.(freshEmptyChecker); ok && fc.IsFreshEmptyDir(cid) {
-		preExisting = nil
-	} else {
-		preExisting, err = q.client.ListFiles(ctx, cid)
+	// Singleflight deduplicates concurrent /api/emby/prewarm + /api/push/prepare for the same code.
+	sfCh := q.prepSF.DoChan(key, func() (any, error) {
+		rpcCtx, rpcCancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer rpcCancel()
+		cid, err := q.client.CreateFolderPath(rpcCtx, "0", cleanRoot+"/"+first+"/"+code)
 		if err != nil {
-			return "", 0, err
+			return nil, err
 		}
-	}
-
-	now := time.Now()
-	q.mu.Lock()
-	for k, v := range q.prepared {
-		if now.Sub(v.createdAt) > preparedFolderTTL {
-			delete(q.prepared, k)
-		}
-	}
-	if len(q.prepared) >= 128 {
-		evict := len(q.prepared) - 100
-		for k := range q.prepared {
-			delete(q.prepared, k)
-			evict--
-			if evict <= 0 {
-				break
+		var preExisting []drive.FileItem
+		if fc, ok := q.client.(freshEmptyChecker); ok && fc.IsFreshEmptyDir(cid) {
+			preExisting = nil
+		} else {
+			preExisting, err = q.client.ListFiles(rpcCtx, cid)
+			if err != nil {
+				return nil, err
 			}
 		}
+		pf := preparedFolder{
+			targetCID:   cid,
+			preExisting: preExisting,
+			createdAt:   time.Now(),
+		}
+		now := pf.createdAt
+		q.mu.Lock()
+		for k, v := range q.prepared {
+			if now.Sub(v.createdAt) > preparedFolderTTL {
+				delete(q.prepared, k)
+			}
+		}
+		if len(q.prepared) >= 128 {
+			evict := len(q.prepared) - 100
+			for k := range q.prepared {
+				delete(q.prepared, k)
+				evict--
+				if evict <= 0 {
+					break
+				}
+			}
+		}
+		q.prepared[key] = pf
+		q.mu.Unlock()
+		return pf, nil
+	})
+	select {
+	case <-ctx.Done():
+		return "", 0, ctx.Err()
+	case res := <-sfCh:
+		if res.Err != nil {
+			return "", 0, res.Err
+		}
+		pf := res.Val.(preparedFolder)
+		return pf.targetCID, len(pf.preExisting), nil
 	}
-	q.prepared[key] = preparedFolder{
-		targetCID:   cid,
-		preExisting: preExisting,
-		createdAt:   now,
-	}
-	q.mu.Unlock()
-	return cid, len(preExisting), nil
 }
 
 func (q *Queue) consumePreparedFolder(root, code string) (string, []drive.FileItem) {
@@ -399,21 +419,47 @@ func (q *Queue) pruneOldDoneLocked() []string {
 }
 
 func (q *Queue) persistJobSnap(snap *Job) {
-	if q.store == nil || snap == nil {
+	q.persistJobOrdered(snap, 0)
+}
+
+// persistJobOrdered writes a job snapshot to SQLite completely outside q.mu while enforcing
+// monotonic per-job revision ordering so concurrent off-lock saves can never regress newer state.
+func (q *Queue) persistJobOrdered(snap *Job, seq uint64) {
+	if q.store == nil || snap == nil || snap.ID == "" {
 		return
 	}
 	b, err := json.Marshal(snap)
 	if err != nil {
 		return
 	}
-	_ = q.store.SavePushJob(snap.ID, snap.Code, snap.Status, string(b), snap.CreatedAt, time.Now().UnixMilli())
+	q.persistMu.Lock()
+	if seq > 0 && seq <= q.persistedRev[snap.ID] {
+		q.persistMu.Unlock()
+		return
+	}
+	if err := q.store.SavePushJob(snap.ID, snap.Code, snap.Status, string(b), snap.CreatedAt, time.Now().UnixMilli()); err == nil && seq > 0 {
+		q.persistedRev[snap.ID] = seq
+	}
+	q.persistMu.Unlock()
+}
+
+func (q *Queue) deletePersistedJob(id string) {
+	if id == "" {
+		return
+	}
+	q.persistMu.Lock()
+	delete(q.persistedRev, id)
+	if q.store != nil {
+		_ = q.store.DeletePushJob(id)
+	}
+	q.persistMu.Unlock()
 }
 
 func (q *Queue) persistJobLocked(j *Job) {
 	if q.store == nil || j == nil {
 		return
 	}
-	q.persistJobSnap(cloneJob(j))
+	q.persistJobOrdered(cloneJob(j), q.rev)
 }
 
 // Subscribe registers an SSE subscriber channel and returns an unsubscribe closure.
@@ -496,13 +542,14 @@ func (q *Queue) enqueueInternal(rawCode, magnet, root string, minSizeMB int64, a
 				}
 				existing.Logs = append(existing.Logs, "已关联并发 Emby 预刮削与 STRM 自动入库…")
 				existing.LatestLine = "已关联并发 Emby 预刮削与 STRM 自动入库…"
-				q.persistJobLocked(existing)
 				q.bumpRevLocked()
 				changed = true
 			}
 			snap := cloneJob(existing)
+			rev := q.rev
 			q.mu.Unlock()
 			if changed {
+				q.persistJobOrdered(snap, rev)
 				q.broadcast(Event{Type: "job_update", Job: snap})
 			}
 			return snap, true, nil
@@ -541,11 +588,12 @@ func (q *Queue) enqueueInternal(rawCode, magnet, root string, minSizeMB int64, a
 		CreatedAt:    now,
 	}
 	q.jobs = append(q.jobs, job)
-	q.persistJobLocked(job)
 	q.bumpRevLocked()
 	snap := cloneJob(job)
+	rev := q.rev
 	q.mu.Unlock()
 
+	q.persistJobOrdered(snap, rev)
 	q.broadcast(Event{Type: "job_update", Job: snap})
 	q.signalWakeup()
 	return snap, false, nil
@@ -553,10 +601,11 @@ func (q *Queue) enqueueInternal(rawCode, magnet, root string, minSizeMB int64, a
 
 // CreateEmbyOnlyJob tracks a fast Emby STRM + MTT scrape task for works already indexed in 115
 // so live progress appears in both the JavDB floating tray and /admin queue without touching 115.
-func (q *Queue) CreateEmbyOnlyJob(rawCode string, items []media.Item) (*Job, error) {
+// Returns deduped=true when an identical EmbyOnly job is already running (caller must not spawn a 2nd ingest).
+func (q *Queue) CreateEmbyOnlyJob(rawCode string, items []media.Item) (*Job, bool, error) {
 	code := media.NormalizeCode(rawCode)
 	if code == "" {
-		return nil, fmt.Errorf("无效番号: %q", rawCode)
+		return nil, false, fmt.Errorf("无效番号: %q", rawCode)
 	}
 	now := time.Now().UnixMilli()
 	q.mu.Lock()
@@ -565,7 +614,7 @@ func (q *Queue) CreateEmbyOnlyJob(rawCode string, items []media.Item) (*Job, err
 		if existing.EmbyOnly && existing.Status == "running" && media.CanonicalCodeKey(existing.Code) == canon {
 			snap := cloneJob(existing)
 			q.mu.Unlock()
-			return snap, nil
+			return snap, true, nil
 		}
 	}
 	job := &Job{
@@ -584,12 +633,13 @@ func (q *Queue) CreateEmbyOnlyJob(rawCode string, items []media.Item) (*Job, err
 		StartedAt:  now,
 	}
 	q.jobs = append(q.jobs, job)
-	q.persistJobLocked(job)
 	q.bumpRevLocked()
 	snap := cloneJob(job)
+	rev := q.rev
 	q.mu.Unlock()
+	q.persistJobOrdered(snap, rev)
 	q.broadcast(Event{Type: "job_update", Job: snap})
-	return snap, nil
+	return snap, false, nil
 }
 
 // UpdateJobEmby updates Emby sync progress, ItemId, Web URL, and appends a log line onto a tracked job.
@@ -637,10 +687,11 @@ func (q *Queue) UpdateJobEmby(jobID, embyStatus, embyItemID, embyURL, logLine st
 			target.Progress = 100
 		}
 	}
-	q.persistJobLocked(target)
 	q.bumpRevLocked()
 	snap := cloneJob(target)
+	rev := q.rev
 	q.mu.Unlock()
+	q.persistJobOrdered(snap, rev)
 	q.broadcast(Event{Type: "job_update", Job: snap})
 }
 
@@ -680,15 +731,14 @@ func (q *Queue) FinishEmbyOnlyJob(jobID string, ok bool, errMsg string) {
 			target.LatestLine = line
 		}
 	}
-	q.persistJobLocked(target)
 	prunedIDs := q.pruneOldDoneLocked()
 	q.bumpRevLocked()
 	snap := cloneJob(target)
+	rev := q.rev
 	q.mu.Unlock()
+	q.persistJobOrdered(snap, rev)
 	for _, pid := range prunedIDs {
-		if q.store != nil {
-			_ = q.store.DeletePushJob(pid)
-		}
+		q.deletePersistedJob(pid)
 		q.broadcast(Event{Type: "job_deleted", ID: pid})
 	}
 	q.broadcast(Event{Type: "job_update", Job: snap})
@@ -724,9 +774,7 @@ func (q *Queue) DeleteJob(id string) error {
 	q.bumpRevLocked()
 	q.mu.Unlock()
 
-	if q.store != nil {
-		_ = q.store.DeletePushJob(id)
-	}
+	q.deletePersistedJob(id)
 	if cancelHash != "" && q.client != nil && q.client.IsLoggedIn() {
 		go func(h string) {
 			delCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -805,11 +853,12 @@ func (q *Queue) RetryJob(id string, overrideMagnet string) (*Job, error) {
 		target.Logs = append(target.Logs, "已重新加入队列等待重试…")
 		target.LatestLine = "已重新加入队列等待重试…"
 	}
-	q.persistJobLocked(target)
 	q.bumpRevLocked()
 	snap := cloneJob(target)
+	rev := q.rev
 	q.mu.Unlock()
 
+	q.persistJobOrdered(snap, rev)
 	if oldHashToCancel != "" && q.client != nil && q.client.IsLoggedIn() {
 		go func(h string) {
 			delCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -884,11 +933,12 @@ func (q *Queue) RecordExternalError(rawCode, magnet, errMsg, note string) (*Job,
 		target.Logs = target.Logs[len(target.Logs)-80:]
 	}
 	target.LatestLine = line
-	q.persistJobLocked(target)
 	q.bumpRevLocked()
 	snap := cloneJob(target)
+	rev := q.rev
 	q.mu.Unlock()
 
+	q.persistJobOrdered(snap, rev)
 	q.broadcast(Event{Type: "job_update", Job: snap})
 	return snap, nil
 }
@@ -1013,7 +1063,13 @@ func (q *Queue) executeJob(ctx context.Context, job *Job) {
 		q.mu.RUnlock()
 		if hook != nil {
 			embyHookFired.Do(func() {
-				go hook(snap, append([]media.Item(nil), items...))
+				// Track onPlayReady goroutine under q.wg (safe: executeJob runs inside workerLoop which holds q.wg > 0)
+				// so queue.Stop() waits for Emby FinalizeAfterPush before srv.Close() tears down Emby/MTT/SQLite!
+				q.wg.Add(1)
+				go func(s *Job, its []media.Item) {
+					defer q.wg.Done()
+					hook(s, its)
+				}(snap, append([]media.Item(nil), items...))
 			})
 		}
 	}
@@ -1037,18 +1093,22 @@ func (q *Queue) executeJob(ctx context.Context, job *Job) {
 			q.mu.Lock()
 			cpCopy := cp
 			job.Checkpoint = &cpCopy
-			q.persistJobLocked(job)
+			q.bumpRevLocked()
+			snap := cloneJob(job)
+			rev := q.rev
 			q.mu.Unlock()
+			q.persistJobOrdered(snap, rev)
 		},
 		OnFilesReady: func(items []media.Item) {
 			if q.store != nil && len(items) > 0 {
 				if saved, err := q.store.UpsertItems(items); err == nil && len(saved) > 0 {
 					q.mu.Lock()
 					job.PlayItems = saved
-					q.persistJobLocked(job)
 					q.bumpRevLocked()
 					snap := cloneJob(job)
+					rev := q.rev
 					q.mu.Unlock()
+					q.persistJobOrdered(snap, rev)
 					if q.resolver != nil {
 						q.resolver.PrewarmAsync(saved, "")
 					}
@@ -1070,9 +1130,11 @@ func (q *Queue) executeJob(ctx context.Context, job *Job) {
 			job.Status = "queued"
 			job.Logs = append(job.Logs, "服务正在重启，已保留断点待下次启动自动续跑…")
 			job.LatestLine = "服务正在重启，已保留断点待下次启动自动续跑…"
-			q.persistJobLocked(job)
 			q.bumpRevLocked()
+			snap := cloneJob(job)
+			rev := q.rev
 			q.mu.Unlock()
+			q.persistJobOrdered(snap, rev)
 			return
 		}
 		log.Printf("PUSH %s | ERR (%dms): %v", job.Code, time.Since(execStart).Milliseconds(), err)
@@ -1081,10 +1143,11 @@ func (q *Queue) executeJob(ctx context.Context, job *Job) {
 		job.ErrorMessage = err.Error()
 		job.Logs = append(job.Logs, "错误："+err.Error())
 		job.LatestLine = "错误：" + err.Error()
-		q.persistJobLocked(job)
 		q.bumpRevLocked()
 		snap := cloneJob(job)
+		rev := q.rev
 		q.mu.Unlock()
+		q.persistJobOrdered(snap, rev)
 		q.broadcast(Event{Type: "job_update", Job: snap})
 		return
 	}
@@ -1105,10 +1168,11 @@ func (q *Queue) executeJob(ctx context.Context, job *Job) {
 		note := fmt.Sprintf("离线超 %ds 未秒离，已挂起并每 %ds 后台续查（当前 %.1f%%），不阻塞队列", int(q.suspendAfter.Seconds()), int(q.suspendPoll.Seconds()), pct)
 		job.Logs = append(job.Logs, note)
 		job.LatestLine = note
-		q.persistJobLocked(job)
 		q.bumpRevLocked()
 		snap := cloneJob(job)
+		rev := q.rev
 		q.mu.Unlock()
+		q.persistJobOrdered(snap, rev)
 		q.broadcast(Event{Type: "job_update", Job: snap})
 		return
 	}
@@ -1135,15 +1199,14 @@ func (q *Queue) executeJob(ctx context.Context, job *Job) {
 	job.Checkpoint = nil
 	job.SuspendedTask = nil
 	job.preResolved = nil
-	q.persistJobLocked(job)
 	prunedIDs := q.pruneOldDoneLocked()
 	q.bumpRevLocked()
 	snap := cloneJob(job)
+	rev := q.rev
 	q.mu.Unlock()
+	q.persistJobOrdered(snap, rev)
 	for _, pid := range prunedIDs {
-		if q.store != nil {
-			_ = q.store.DeletePushJob(pid)
-		}
+		q.deletePersistedJob(pid)
 		q.broadcast(Event{Type: "job_deleted", ID: pid})
 	}
 	q.broadcast(Event{Type: "job_update", Job: snap})
@@ -1255,10 +1318,11 @@ func (q *Queue) PollSuspendedOnce(ctx context.Context) (int, error) {
 				job.MissingPolls = 0
 				job.Logs = append(job.Logs, "后台检测到 115 离线完成，自动入队整理入库…")
 				job.LatestLine = "后台检测到 115 离线完成，自动入队整理入库…"
-				q.persistJobLocked(job)
 				q.bumpRevLocked()
 				snap := cloneJob(job)
+				rev := q.rev
 				q.mu.Unlock()
+				q.persistJobOrdered(snap, rev)
 				q.broadcast(Event{Type: "job_update", Job: snap})
 				resumedCount++
 				continue
@@ -1273,10 +1337,11 @@ func (q *Queue) PollSuspendedOnce(ctx context.Context) (int, error) {
 				job.ErrorMessage = fmt.Sprintf("115 离线任务失败（%s）", task.StatusText)
 				job.Logs = append(job.Logs, "错误："+job.ErrorMessage)
 				job.LatestLine = "错误：" + job.ErrorMessage
-				q.persistJobLocked(job)
 				q.bumpRevLocked()
 				snap := cloneJob(job)
+				rev := q.rev
 				q.mu.Unlock()
+				q.persistJobOrdered(snap, rev)
 				if task.InfoHash != "" {
 					go func(h string) {
 						delCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1301,13 +1366,15 @@ func (q *Queue) PollSuspendedOnce(ctx context.Context) (int, error) {
 			job.SuspendedTask = task
 			job.LatestLine = nextLine
 			var snap *Job
+			var rev uint64
 			if changed {
 				q.bumpRevLocked()
 				snap = cloneJob(job)
+				rev = q.rev
 			}
 			q.mu.Unlock()
 			if snap != nil {
-				q.persistJobSnap(snap)
+				q.persistJobOrdered(snap, rev)
 				q.broadcast(Event{Type: "job_update", Job: snap})
 			}
 		} else {
@@ -1339,10 +1406,11 @@ func (q *Queue) PollSuspendedOnce(ctx context.Context) (int, error) {
 				job.MissingPolls = 0
 				job.Logs = append(job.Logs, "检测到目标目录已落地新文件，自动入队整理入库…")
 				job.LatestLine = "检测到目标目录已落地新文件，自动入队整理入库…"
-				q.persistJobLocked(job)
 				q.bumpRevLocked()
 				snap := cloneJob(job)
+				rev := q.rev
 				q.mu.Unlock()
+				q.persistJobOrdered(snap, rev)
 				q.broadcast(Event{Type: "job_update", Job: snap})
 				resumedCount++
 			} else {
@@ -1358,10 +1426,11 @@ func (q *Queue) PollSuspendedOnce(ctx context.Context) (int, error) {
 					job.Logs = append(job.Logs, "错误："+job.ErrorMessage)
 					job.LatestLine = "错误：" + job.ErrorMessage
 				}
-				q.persistJobLocked(job)
 				q.bumpRevLocked()
 				snap := cloneJob(job)
+				rev := q.rev
 				q.mu.Unlock()
+				q.persistJobOrdered(snap, rev)
 				q.broadcast(Event{Type: "job_update", Job: snap})
 			}
 		}

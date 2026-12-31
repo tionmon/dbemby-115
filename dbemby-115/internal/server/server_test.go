@@ -681,7 +681,7 @@ func TestServer_Play302CacheAndMCPCompat(t *testing.T) {
 		t.Fatalf("expected instant glossary match for 極上, got %+v", glossOut)
 	}
 
-	// 18. Dead pickcode auto-pruning: transient timeout keeps item (502), explicit 70005 deletes from SQLite (404)!
+	// 18. Dead pickcode auto-pruning: transient timeout & 990001 auth expiry MUST keep item (502); explicit 70005 deletes from SQLite (404)!
 	md.downErr.Store("context deadline exceeded (timeout)")
 	reqTimeout, _ := http.NewRequest("GET", ts.URL+"/p/pc952/JUR-952.mp4?refresh=1", nil)
 	rTO, err := noRedir.Do(reqTimeout)
@@ -691,6 +691,17 @@ func TestServer_Play302CacheAndMCPCompat(t *testing.T) {
 	rTO.Body.Close()
 	if _, stillThere := store.GetByPickCode("pc952"); !stillThere {
 		t.Fatal("transient timeout must NEVER prune pickcode from SQLite")
+	}
+
+	md.downErr.Store("[990001] user not login")
+	reqAuthExp, _ := http.NewRequest("GET", ts.URL+"/p/pc952/JUR-952.mp4?refresh=1", nil)
+	rAuthExp, err := noRedir.Do(reqAuthExp)
+	if err != nil || rAuthExp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 on 990001 expired session, got err=%v status=%v", err, rAuthExp.StatusCode)
+	}
+	rAuthExp.Body.Close()
+	if _, stillThere := store.GetByPickCode("pc952"); !stillThere {
+		t.Fatal("115 errno 990001 (user not login) must NEVER prune pickcode from SQLite")
 	}
 
 	md.downErr.Store("115 error 70005: 文件不存在")

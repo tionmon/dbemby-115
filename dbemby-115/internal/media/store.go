@@ -668,8 +668,8 @@ func (s *Store) UpsertItems(items []Item) ([]Item, error) {
 		s.dbWriteMu.Unlock()
 		return nil, err
 	}
-	s.dbWriteMu.Unlock()
 
+	// Keep dbWriteMu held over the brief RAM mirror update so DB commit order & RAM stay strictly linearizable.
 	s.mu.Lock()
 	for i := range prepared {
 		if prev, ok := s.byPickCode[prepared[i].PickCode]; ok && prev.CreatedAt > 0 {
@@ -680,6 +680,7 @@ func (s *Store) UpsertItems(items []Item) ([]Item, error) {
 	}
 	s.upsertMemoryLocked(prepared)
 	s.mu.Unlock()
+	s.dbWriteMu.Unlock()
 	return prepared, nil
 }
 
@@ -688,8 +689,8 @@ func (s *Store) DeletePickCode(pickCode string) (bool, error) {
 	clean := strings.TrimSpace(pickCode)
 	s.dbWriteMu.Lock()
 	res, err := s.db.Exec(`DELETE FROM media_items WHERE pick_code = ?`, clean)
-	s.dbWriteMu.Unlock()
 	if err != nil {
+		s.dbWriteMu.Unlock()
 		return false, err
 	}
 	n, _ := res.RowsAffected()
@@ -697,8 +698,10 @@ func (s *Store) DeletePickCode(pickCode string) (bool, error) {
 		s.mu.Lock()
 		s.deleteMemoryLocked(clean)
 		s.mu.Unlock()
+		s.dbWriteMu.Unlock()
 		return true, nil
 	}
+	s.dbWriteMu.Unlock()
 	return false, nil
 }
 
@@ -747,11 +750,11 @@ func (s *Store) PruneUnderPrefix(prefix string, validPickCodes map[string]struct
 		s.dbWriteMu.Unlock()
 		return 0, err
 	}
-	s.dbWriteMu.Unlock()
 
 	s.mu.Lock()
 	s.deleteMemoryLocked(stale...)
 	s.mu.Unlock()
+	s.dbWriteMu.Unlock()
 	return len(stale), nil
 }
 

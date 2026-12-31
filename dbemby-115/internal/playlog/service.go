@@ -899,6 +899,110 @@ func scanProgressRow(row *sql.Row) (*ProgressRecord, bool) {
 	return &r, true
 }
 
+func scanProgressRows(rows *sql.Rows) (*ProgressRecord, bool) {
+	var r ProgressRecord
+	if err := rows.Scan(
+		&r.WorkKey, &r.Code, &r.PickCode, &r.FileName, &r.SourceURL, &r.Player,
+		&r.PositionSec, &r.DurationSec, &r.ProgressPct, &r.TotalWatched, &r.LastWatchedSec,
+		&r.LastSeekCount, &r.PlayCount, &r.Status, &r.LastEvent, &r.LastSessionID, &r.LastSeq, &r.LastClientTS, &r.UpdatedAt,
+	); err != nil {
+		return nil, false
+	}
+	return &r, true
+}
+
+// GetResumeBatch resolves progress records for up to N codes (+ optional pickCodes) in at most 2 IN queries,
+// eliminating the 100~200 query N+1 storm on POST /api/work/status/batch.
+func (s *Service) GetResumeBatch(codes []string, pickCodesByCode map[string]string) map[string]*ProgressRecord {
+	out := make(map[string]*ProgressRecord)
+	if s.readDB == nil || len(codes) == 0 {
+		return out
+	}
+	workKeys := make([]string, 0, len(codes))
+	seenWK := make(map[string]struct{}, len(codes))
+	wkToCodes := make(map[string][]string, len(codes))
+	for _, raw := range codes {
+		wk := normalizeWorkCode(raw, "", "")
+		if wk == "" {
+			continue
+		}
+		wkToCodes[wk] = append(wkToCodes[wk], raw)
+		if _, dup := seenWK[wk]; !dup {
+			seenWK[wk] = struct{}{}
+			workKeys = append(workKeys, wk)
+		}
+	}
+	if len(workKeys) > 0 {
+		ph := strings.Repeat("?,", len(workKeys))
+		ph = ph[:len(ph)-1]
+		args := make([]any, len(workKeys))
+		for i, wk := range workKeys {
+			args[i] = wk
+		}
+		if rows, err := s.readDB.Query(`
+			SELECT work_key, code, pick_code, file_name, source_url, player,
+			       position_sec, duration_sec, progress_pct, total_watched, last_watched_sec,
+			       last_seek_count, play_count, status, last_event, last_session_id, last_seq, last_ts_ms, updated_at
+			FROM play_progress WHERE work_key IN (`+ph+`)
+		`, args...); err == nil {
+			for rows.Next() {
+				if rec, ok := scanProgressRows(rows); ok {
+					for _, origCode := range wkToCodes[rec.WorkKey] {
+						out[origCode] = rec
+					}
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+	// Fallback batch lookup by pick_code ONLY for unmatched codes that have a pickCode.
+	if len(pickCodesByCode) > 0 {
+		pcs := make([]string, 0, len(pickCodesByCode))
+		seenPC := make(map[string]struct{}, len(pickCodesByCode))
+		pcToCodes := make(map[string][]string)
+		for code, pc := range pickCodesByCode {
+			if _, matched := out[code]; matched {
+				continue
+			}
+			pc = strings.TrimSpace(pc)
+			if pc == "" {
+				continue
+			}
+			pcToCodes[pc] = append(pcToCodes[pc], code)
+			if _, dup := seenPC[pc]; !dup {
+				seenPC[pc] = struct{}{}
+				pcs = append(pcs, pc)
+			}
+		}
+		if len(pcs) > 0 {
+			ph := strings.Repeat("?,", len(pcs))
+			ph = ph[:len(ph)-1]
+			args := make([]any, len(pcs))
+			for i, pc := range pcs {
+				args[i] = pc
+			}
+			if rows, err := s.readDB.Query(`
+				SELECT work_key, code, pick_code, file_name, source_url, player,
+				       position_sec, duration_sec, progress_pct, total_watched, last_watched_sec,
+				       last_seek_count, play_count, status, last_event, last_session_id, last_seq, last_ts_ms, updated_at
+				FROM play_progress WHERE pick_code IN (`+ph+`) ORDER BY updated_at DESC
+			`, args...); err == nil {
+				for rows.Next() {
+					if rec, ok := scanProgressRows(rows); ok {
+						for _, origCode := range pcToCodes[rec.PickCode] {
+							if _, already := out[origCode]; !already {
+								out[origCode] = rec
+							}
+						}
+					}
+				}
+				_ = rows.Close()
+			}
+		}
+	}
+	return out
+}
+
 func (s *Service) GetResume(code, pickCode string) (*ProgressRecord, bool) {
 	if s.readDB == nil {
 		return nil, false

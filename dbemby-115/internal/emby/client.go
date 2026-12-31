@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -169,12 +170,38 @@ type Client struct {
 }
 
 func NewClient() *Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = (&net.Dialer{
+		Timeout:   8 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	tr.MaxIdleConns = 32
+	tr.MaxIdleConnsPerHost = 16
+	tr.IdleConnTimeout = 90 * time.Second
+	tr.TLSHandshakeTimeout = 10 * time.Second
+	tr.ResponseHeaderTimeout = 25 * time.Second
 	return &Client{
 		hc: &http.Client{
-			Timeout: 30 * time.Second,
+			Transport: tr,
+			Timeout:   30 * time.Second,
 		},
 		adminUserID: make(map[string]string),
 	}
+}
+
+// InvalidateAdminUserID clears cached Emby admin UserId(s) (pass empty serverURL to clear all).
+func (c *Client) InvalidateAdminUserID(serverURL string) {
+	if c == nil {
+		return
+	}
+	key := strings.TrimRight(strings.TrimSpace(serverURL), "/")
+	c.userMu.Lock()
+	if key == "" {
+		clear(c.adminUserID)
+	} else {
+		delete(c.adminUserID, key)
+	}
+	c.userMu.Unlock()
 }
 
 func (c *Client) CloseIdleConnections() {
@@ -333,6 +360,16 @@ func (c *Client) RefreshLibrary(ctx context.Context, serverURL, apiKey, _ string
 // FindMovieByCode locates a Movie in Emby by folder/file path or code without relying solely on
 // SearchTerm (Emby SearchTerm only matches Name/OriginalTitle and misses pure Japanese/Chinese NFO titles).
 func (c *Client) FindMovieByCode(ctx context.Context, serverURL, apiKey, code, embyFolderPath string, embyFilePaths ...string) (*EmbyMovieItem, error) {
+	return c.findMovieByCodeInternal(ctx, serverURL, apiKey, code, embyFolderPath, true, embyFilePaths...)
+}
+
+// FindMovieByCodeFast performs ONLY O(1) DateCreated DESC + exact Path lookup without full-library SearchTerm,
+// preventing scan polling from putting unnecessary text-search pressure on Emby SQLite.
+func (c *Client) FindMovieByCodeFast(ctx context.Context, serverURL, apiKey, code, embyFolderPath string, embyFilePaths ...string) (*EmbyMovieItem, error) {
+	return c.findMovieByCodeInternal(ctx, serverURL, apiKey, code, embyFolderPath, false, embyFilePaths...)
+}
+
+func (c *Client) findMovieByCodeInternal(ctx context.Context, serverURL, apiKey, code, embyFolderPath string, allowSearchTerm bool, embyFilePaths ...string) (*EmbyMovieItem, error) {
 	const itemFields = "ProviderIds,Path,SortName,ImageTags,BackdropImageTags,LocalTrailerCount,PartCount,MediaStreams,RunTimeTicks"
 	wantDir := strings.ToLower(strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(embyFolderPath), `\`, "/"), "/"))
 	wantCode := strings.ToUpper(strings.TrimSpace(code))
@@ -401,8 +438,8 @@ func (c *Client) FindMovieByCode(ctx context.Context, serverURL, apiKey, code, e
 		}
 	}
 
-	// 3. Fallback SearchTerm lookup
-	if wantCode != "" {
+	// 3. Fallback SearchTerm lookup (skipped during high-frequency scan polls)
+	if allowSearchTerm && wantCode != "" {
 		qSearch := url.Values{}
 		qSearch.Set("SearchTerm", code)
 		qSearch.Set("Limit", "20")
@@ -486,6 +523,9 @@ func (c *Client) GetAdminUserID(ctx context.Context, serverURL, apiKey string) (
 		return "", errors.New("未在 Emby 中找到可用用户")
 	}
 	c.userMu.Lock()
+	if len(c.adminUserID) >= 16 {
+		clear(c.adminUserID)
+	}
 	c.adminUserID[key] = picked
 	c.userMu.Unlock()
 	return picked, nil
@@ -505,7 +545,15 @@ func (c *Client) ProbeMediaInfo(ctx context.Context, serverURL, apiKey, itemID s
 	if err != nil {
 		return nil, err
 	}
-	sum, err := c.probeSingleItem(ctx, serverURL, apiKey, userID, itemID)
+	sum, statusCode, err := c.probeSingleItem(ctx, serverURL, apiKey, userID, itemID)
+	// If cached adminUserID went stale (e.g. Emby recreated or user changed), refresh once and retry.
+	if err != nil && (statusCode == http.StatusBadRequest || statusCode == http.StatusUnauthorized || statusCode == http.StatusNotFound) {
+		c.InvalidateAdminUserID(serverURL)
+		if freshUID, uErr := c.GetAdminUserID(ctx, serverURL, apiKey); uErr == nil && freshUID != "" && freshUID != userID {
+			userID = freshUID
+			sum, _, err = c.probeSingleItem(ctx, serverURL, apiKey, userID, itemID)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -524,7 +572,7 @@ func (c *Client) ProbeMediaInfo(ctx context.Context, serverURL, apiKey, itemID s
 			if pid == "" || pid == itemID || ctx.Err() != nil {
 				continue
 			}
-			if _, aErr := c.probeSingleItem(ctx, serverURL, apiKey, userID, pid); aErr == nil {
+			if _, _, aErr := c.probeSingleItem(ctx, serverURL, apiKey, userID, pid); aErr == nil {
 				sum.PartsProbed++
 			}
 		}
@@ -533,7 +581,7 @@ func (c *Client) ProbeMediaInfo(ctx context.Context, serverURL, apiKey, itemID s
 	return sum, nil
 }
 
-func (c *Client) probeSingleItem(ctx context.Context, serverURL, apiKey, userID, itemID string) (*MediaInfoSummary, error) {
+func (c *Client) probeSingleItem(ctx context.Context, serverURL, apiKey, userID, itemID string) (*MediaInfoSummary, int, error) {
 	ep := fmt.Sprintf("/Items/%s/PlaybackInfo?UserId=%s&AutoOpenLiveStream=false", url.PathEscape(itemID), url.QueryEscape(userID))
 	reqBody := map[string]any{
 		"DeviceProfile": map[string]any{
@@ -552,8 +600,9 @@ func (c *Client) probeSingleItem(ctx context.Context, serverURL, apiKey, userID,
 			MediaStreams []EmbyMediaStream `json:"MediaStreams"`
 		} `json:"MediaSources"`
 	}
-	if _, _, err := c.doJSON(ctx, http.MethodPost, embyEndpoint(serverURL, ep), apiKey, reqBody, &resp); err != nil {
-		return nil, err
+	stCode, _, err := c.doJSON(ctx, http.MethodPost, embyEndpoint(serverURL, ep), apiKey, reqBody, &resp)
+	if err != nil {
+		return nil, stCode, err
 	}
 	sum := &MediaInfoSummary{ItemID: itemID}
 	for _, ms := range resp.MediaSources {
@@ -572,9 +621,9 @@ func (c *Client) probeSingleItem(ctx context.Context, serverURL, apiKey, userID,
 		}
 	}
 	if sum.StreamCount == 0 {
-		return sum, errors.New("Emby 未能提取到音视频流信息（请检查 .strm 直链是否可达）")
+		return sum, stCode, errors.New("Emby 未能提取到音视频流信息（请检查 .strm 直链是否可达）")
 	}
-	return sum, nil
+	return sum, stCode, nil
 }
 
 func fillStreamsIntoSummary(sum *MediaInfoSummary, streams []EmbyMediaStream) {

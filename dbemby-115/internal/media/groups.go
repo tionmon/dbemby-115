@@ -88,10 +88,10 @@ func (s *Store) CreateGroup(rawName string) (MediaGroup, error) {
 		WHERE g.name = ?
 		GROUP BY g.id
 	`, name).Scan(&g.ID, &g.Name, &g.CreatedAt, &g.Count)
-	s.dbWriteMu.Unlock()
 	if err == nil {
 		s.refreshGroupsCacheFromDB()
 	}
+	s.dbWriteMu.Unlock()
 	return g, err
 }
 
@@ -119,10 +119,10 @@ func (s *Store) DeleteGroup(id int64) (bool, error) {
 		s.dbWriteMu.Unlock()
 		return false, err
 	}
-	s.dbWriteMu.Unlock()
 	if n > 0 {
 		s.refreshGroupsCacheFromDB()
 	}
+	s.dbWriteMu.Unlock()
 	return n > 0, nil
 }
 
@@ -161,8 +161,8 @@ func (s *Store) SetWorkGroups(rawCode string, groupIDs []int64) error {
 		s.dbWriteMu.Unlock()
 		return err
 	}
-	s.dbWriteMu.Unlock()
 	s.refreshGroupsCacheFromDB()
+	s.dbWriteMu.Unlock()
 	return nil
 }
 
@@ -179,10 +179,10 @@ func (s *Store) ToggleWorkGroup(rawCode string, groupID int64, add bool) error {
 	} else {
 		_, err = s.db.Exec(`DELETE FROM media_group_items WHERE group_id = ? AND code = ?`, groupID, code)
 	}
-	s.dbWriteMu.Unlock()
 	if err == nil {
 		s.refreshGroupsCacheFromDB()
 	}
+	s.dbWriteMu.Unlock()
 	return err
 }
 

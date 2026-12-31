@@ -18,6 +18,7 @@ import (
 	"dbemby-115/internal/emby"
 	"dbemby-115/internal/media"
 	"dbemby-115/internal/mttlite"
+	"dbemby-115/internal/playlog"
 )
 
 type avscanLibraryAdapter struct {
@@ -264,7 +265,7 @@ type workPreviewMeta struct {
 	Source      string   `json:"source,omitempty"`
 }
 
-func (s *Server) buildWorkStatus(base, normCode string, items []media.Item) workStatusEntry {
+func (s *Server) buildWorkStatus(base, normCode string, items []media.Item, playlogRec *playlog.ProgressRecord, embySt *emby.ItemStatusView) workStatusEntry {
 	entry := workStatusEntry{Code: normCode}
 	if len(items) > 0 {
 		views := make([]apiItemView, len(items))
@@ -290,31 +291,44 @@ func (s *Server) buildWorkStatus(base, normCode string, items []media.Item) work
 			Items:       views,
 		}
 	}
+	if playlogRec != nil {
+		entry.Playlog = workPlaylogBrief{
+			Found:       true,
+			Status:      playlogRec.Status,
+			ProgressPct: playlogRec.ProgressPct,
+			PositionSec: playlogRec.PositionSec,
+			DurationSec: playlogRec.DurationSec,
+		}
+	}
+	if embySt != nil && (embySt.InEmby || embySt.Status != "") {
+		cp := *embySt
+		entry.Emby = &cp
+	}
+	return entry
+}
+
+func (s *Server) buildWorkStatusSingle(base, normCode string, items []media.Item) workStatusEntry {
+	var plRec *playlog.ProgressRecord
 	if s.playlog != nil {
 		pc := ""
 		if len(items) > 0 {
 			pc = items[0].PickCode
 		}
 		if rec, ok := s.playlog.GetResume(normCode, pc); ok {
-			entry.Playlog = workPlaylogBrief{
-				Found:       true,
-				Status:      rec.Status,
-				ProgressPct: rec.ProgressPct,
-				PositionSec: rec.PositionSec,
-				DurationSec: rec.DurationSec,
-			}
+			plRec = rec
 		}
 	}
+	var emSt *emby.ItemStatusView
 	if s.emby != nil {
 		st := s.emby.StatusFor(normCode)
 		if st.InEmby || st.Status != "" {
-			entry.Emby = &st
+			emSt = &st
 		}
 	}
-	return entry
+	return s.buildWorkStatus(base, normCode, items, plRec, emSt)
 }
 
-// handleWorkStatusBatch returns combined O(1) 115 library status + playback URLs + playlog progress for up to 100 codes.
+// handleWorkStatusBatch returns combined O(1) 115 library status + playback URLs + batched playlog & Emby status for up to 100 codes.
 func (s *Server) handleWorkStatusBatch(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Codes []string `json:"codes"`
@@ -345,10 +359,35 @@ func (s *Server) handleWorkStatusBatch(w http.ResponseWriter, r *http.Request) {
 	if s.store != nil && len(normCodes) > 0 {
 		batchHits = s.store.LookupBatch(normCodes)
 	}
+	var playlogMap map[string]*playlog.ProgressRecord
+	if s.playlog != nil && len(normCodes) > 0 {
+		pcs := make(map[string]string, len(batchHits))
+		for c, its := range batchHits {
+			if len(its) > 0 && its[0].PickCode != "" {
+				pcs[c] = its[0].PickCode
+			}
+		}
+		playlogMap = s.playlog.GetResumeBatch(normCodes, pcs)
+	}
+	var embyMap map[string]emby.ItemStatusView
+	if s.emby != nil && len(normCodes) > 0 {
+		embyMap = s.emby.StatusBatch(normCodes)
+	}
+
 	base := s.baseURL(r)
 	out := make(map[string]workStatusEntry, len(normCodes))
 	for _, code := range normCodes {
-		out[code] = s.buildWorkStatus(base, code, batchHits[code])
+		var plRec *playlog.ProgressRecord
+		if playlogMap != nil {
+			plRec = playlogMap[code]
+		}
+		var emSt *emby.ItemStatusView
+		if embyMap != nil {
+			if st, ok := embyMap[code]; ok {
+				emSt = &st
+			}
+		}
+		out[code] = s.buildWorkStatus(base, code, batchHits[code], plRec, emSt)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":    true,
@@ -371,7 +410,7 @@ func (s *Server) handleWorkPreview(w http.ResponseWriter, r *http.Request) {
 		items = s.store.LookupByCode(norm)
 	}
 	base := s.baseURL(r)
-	status := s.buildWorkStatus(base, norm, items)
+	status := s.buildWorkStatusSingle(base, norm, items)
 
 	var meta workPreviewMeta
 	// 1. Fast local work_metadata cache

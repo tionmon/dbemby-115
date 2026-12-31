@@ -3469,6 +3469,13 @@ const adminHTML = `<!doctype html>
       if (prevSection === "playlog" && name !== "playlog") {
         closePlaylogSSE();
       }
+      if (prevSection === "settings" && name !== "settings") {
+        qrPollGen++;
+      }
+      if (prevSection === "emby" && name !== "emby" && embyRefreshTimer) {
+        clearTimeout(embyRefreshTimer);
+        embyRefreshTimer = null;
+      }
       if (name === "queue" && queueDomDirty) renderJobs(true);
       if (name === "gallery") loadGallery();
       if (name === "playlog") { loadPlaylog(); connectPlaylogSSE(); }
@@ -4044,9 +4051,13 @@ const adminHTML = `<!doctype html>
     // QR & Cookie Auth
     let qrPollGen = 0;
     $("qrBtn").onclick = async () => {
+      const btn = $("qrBtn");
+      if (btn.disabled) return;
       const myGen = ++qrPollGen;
+      btn.disabled = true;
       try {
         const res = await api("/api/auth/qrcode/start", { method: "POST", body: JSON.stringify({ app: $("qrApp").value }) });
+        if (myGen !== qrPollGen) return;
         const s = res.session;
         $("qrImg").src = s.qrImageData;
         $("qrStatus").textContent = s.message;
@@ -4072,7 +4083,11 @@ const adminHTML = `<!doctype html>
             await new Promise((r) => setTimeout(r, 900));
           }
         })();
-      } catch (e) { toast("获取二维码失败：" + e.message); }
+      } catch (e) {
+        if (myGen === qrPollGen) toast("获取二维码失败：" + e.message);
+      } finally {
+        btn.disabled = false;
+      }
     };
 
     function switchAuthTab(mode) {
@@ -4802,14 +4817,18 @@ const adminHTML = `<!doctype html>
       tEl.append(tFrag);
     }
 
+    let galMetaPollPaused = false;
     function stopGalMetaPoll() {
+      galMetaPollPaused = false;
       if (galMetaPollTimer) { clearTimeout(galMetaPollTimer); galMetaPollTimer = null; }
     }
     function scheduleGalMetaPoll() {
       if (galMetaPollTimer) return;
+      if (document.hidden) { galMetaPollPaused = true; return; }
+      galMetaPollPaused = false;
       galMetaPollTimer = setTimeout(async () => {
         galMetaPollTimer = null;
-        if (document.hidden) { scheduleGalMetaPoll(); return; }
+        if (document.hidden) { galMetaPollPaused = true; return; }
         try {
           const st = await api("/api/library/metadata/status");
           const p = st.refresh || {};
@@ -5218,14 +5237,22 @@ const adminHTML = `<!doctype html>
         exprEl.readOnly = true;
       }
     }
-    $("plCleanMode").onchange = syncCronInputs;
+    let plRetentionDirty = false;
+    $("plCleanMode").onchange = () => { plRetentionDirty = true; syncCronInputs(); };
+    $("plKeepDays").addEventListener("input", () => { plRetentionDirty = true; });
+    $("plCronExpr").addEventListener("input", () => { plRetentionDirty = true; });
 
-    function renderRetention(ret) {
+    function renderRetention(ret, forceApply) {
       if (!ret) return;
-      $("plCleanMode").value = ret.enabled ? (ret.mode || "daily") : "off";
-      $("plKeepDays").value = ret.keepDays ?? 30;
-      $("plCronExpr").value = ret.cronExpr || "0 4 * * *";
-      syncCronInputs();
+      const ae = document.activeElement;
+      const editing = !forceApply && (plRetentionDirty || ae === $("plCleanMode") || ae === $("plKeepDays") || ae === $("plCronExpr"));
+      if (!editing) {
+        $("plCleanMode").value = ret.enabled ? (ret.mode || "daily") : "off";
+        $("plKeepDays").value = ret.keepDays ?? 30;
+        $("plCronExpr").value = ret.cronExpr || "0 4 * * *";
+        syncCronInputs();
+        plRetentionDirty = false;
+      }
       const pill = $("plCronNextPill");
       if (ret.enabled && ret.nextRunText) {
         pill.className = "pill ok mono";
@@ -5279,7 +5306,8 @@ const adminHTML = `<!doctype html>
 
         const list = $("plList");
         const items = Array.isArray(res.items) ? res.items : [];
-        const nextKeys = items.map((it) => it.workKey + "|" + (it.coverUrl || ""));
+        const schemeSig = adminPlayerScheme + "|" + adminVrPlayerScheme + "|" + (playerMultiWindow ? 1 : 0);
+        const nextKeys = items.map((it) => it.workKey + "|" + (it.coverUrl || "") + "|" + (it.sourceUrl || "") + "|" + (it.title || it.fileName || "") + "|" + schemeSig);
         const sameLayout = items.length > 0 && nextKeys.length === plRenderedKeys.length && nextKeys.every((k, idx) => k === plRenderedKeys[idx]);
 
         if (sameLayout) {
@@ -5485,7 +5513,7 @@ const adminHTML = `<!doctype html>
           method: "PUT",
           body: JSON.stringify({ enabled: mode !== "off", mode, cronExpr, keepDays }),
         });
-        renderRetention(res.retention);
+        renderRetention(res.retention, true);
         toast(mode === "off" ? "已关闭自动清理" : ("已保存自动清理策略，下次执行：" + (res.retention?.nextRunText || cronExpr)));
       } catch (e) { toast("策略校验失败：" + e.message); }
     };
@@ -5521,6 +5549,7 @@ const adminHTML = `<!doctype html>
         closePlaylogSSE();
       } else {
         loadHealth();
+        if (galMetaPollPaused) scheduleGalMetaPoll();
         if (currentSection === "playlog") { loadPlaylog(); connectPlaylogSSE(); }
       }
     });
@@ -5536,6 +5565,7 @@ const adminHTML = `<!doctype html>
       if (currentSection === "playlog") { loadPlaylog(); connectPlaylogSSE(); }
       if (currentSection === "avscan") { loadAvscanStats(); loadAvscanHistory(); loadAvscanSettings(); }
       if (currentSection === "mttlite") { loadMttHealth(false); loadMttSettings(); loadMttLogs(); }
+      if (currentSection === "emby") { loadEmbySettings(); loadEmbyItems(); }
       connectSSE();
     };
     $("refreshAuthBtn").onclick = () => { loadAuth(); loadHealth(); };
@@ -6562,13 +6592,19 @@ const adminHTML = `<!doctype html>
       }
     };
 
+    let avHistAbortCtrl = null;
+    let avHistReqSeq = 0;
     async function loadAvscanHistory(targetPage) {
       if (typeof targetPage === "number" && targetPage >= 1) {
         avHistPage = Math.floor(targetPage);
       }
+      if (avHistAbortCtrl) avHistAbortCtrl.abort();
+      avHistAbortCtrl = new AbortController();
+      const mySeq = ++avHistReqSeq;
       try {
         const q = encodeURIComponent($("avHistQuery").value.trim());
-        const d = await api("/api/avscan/history?page=" + avHistPage + "&pageSize=" + AV_HIST_PAGE_SIZE + "&q=" + q);
+        const d = await api("/api/avscan/history?page=" + avHistPage + "&pageSize=" + AV_HIST_PAGE_SIZE + "&q=" + q, { signal: avHistAbortCtrl.signal });
+        if (mySeq !== avHistReqSeq) return;
         const total = d.total || 0;
         const totalPages = Math.max(1, Math.ceil(total / AV_HIST_PAGE_SIZE));
         const items = Array.isArray(d.items) ? d.items : [];
@@ -6626,11 +6662,13 @@ const adminHTML = `<!doctype html>
           delBtn.className = "btn btn-sm btn-danger";
           delBtn.textContent = "删除";
           delBtn.onclick = async () => {
+            if (delBtn.disabled) return;
+            delBtn.disabled = true;
             try {
               await api("/api/avscan/history?id=" + it.id, { method: "DELETE" });
               toast("已删除记录");
               loadAvscanHistory();
-            } catch (e) { toast("删除失败：" + e.message); }
+            } catch (e) { toast("删除失败：" + e.message); delBtn.disabled = false; }
           };
           tdAct.append(viewBtn, delBtn);
           tr.append(tdAct);
@@ -6943,7 +6981,10 @@ const adminHTML = `<!doctype html>
       } catch (e) { toast("操作失败：" + e.message); }
     };
 
-    async function runMttMsAction(label, fn) {
+    async function runMttMsAction(label, btn, fn) {
+      if (btn && btn.disabled) return;
+      const origTxt = btn ? btn.textContent : "";
+      if (btn) { btn.disabled = true; btn.textContent = "执行中…"; }
       const out = $("mttMsToolOut");
       out.hidden = false;
       out.textContent = label + " 执行中…";
@@ -6953,10 +6994,12 @@ const adminHTML = `<!doctype html>
         loadMttHealth(true);
       } catch (e) {
         out.textContent = label + " 失败：" + e.message;
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = origTxt; }
       }
     }
-    $("mttMsRefreshBtn").onclick = () => runMttMsAction("刷新媒体库", () => api("/api/mtt/mediaserver/refresh", { method: "POST" }));
-    $("mttMsEnrichBtn").onclick = () => runMttMsAction("补齐剧照", () => api("/api/mtt/mediaserver/enrich", {
+    $("mttMsRefreshBtn").onclick = () => runMttMsAction("刷新媒体库", $("mttMsRefreshBtn"), () => api("/api/mtt/mediaserver/refresh", { method: "POST" }));
+    $("mttMsEnrichBtn").onclick = () => runMttMsAction("补齐剧照", $("mttMsEnrichBtn"), () => api("/api/mtt/mediaserver/enrich", {
       method: "POST",
       body: JSON.stringify({
         item_id: $("mttMsItemId").value.trim(),
@@ -6964,8 +7007,8 @@ const adminHTML = `<!doctype html>
         force: $("mttMsForce").checked,
       }),
     }));
-    $("mttMsTrailerBtn").onclick = () => runMttMsAction("Generate Trailers", () => api("/api/mtt/mediaserver/trailers/generate", { method: "POST" }));
-    $("mttMsActorBtn").onclick = () => runMttMsAction("补齐演员头像", () => api("/api/mtt/mediaserver/actors/backfill?limit=" + (Number($("mttMsLimit").value) || 25), { method: "POST" }));
+    $("mttMsTrailerBtn").onclick = () => runMttMsAction("Generate Trailers", $("mttMsTrailerBtn"), () => api("/api/mtt/mediaserver/trailers/generate", { method: "POST" }));
+    $("mttMsActorBtn").onclick = () => runMttMsAction("补齐演员头像", $("mttMsActorBtn"), () => api("/api/mtt/mediaserver/actors/backfill?limit=" + (Number($("mttMsLimit").value) || 25), { method: "POST" }));
 
     function syncMttTranslateEngineUI() {
       const p = ($("mttCfgTransEngine").value || "").toLowerCase();
@@ -7183,10 +7226,16 @@ const adminHTML = `<!doctype html>
       }
     };
 
+    let mttLogsAbortCtrl = null;
+    let mttLogsReqSeq = 0;
     async function loadMttLogs() {
+      if (mttLogsAbortCtrl) mttLogsAbortCtrl.abort();
+      mttLogsAbortCtrl = new AbortController();
+      const mySeq = ++mttLogsReqSeq;
       try {
         const mod = encodeURIComponent($("mttLogModFilter").value);
-        const rows = await api("/api/mtt/logs?limit=100&module=" + mod);
+        const rows = await api("/api/mtt/logs?limit=100&module=" + mod, { signal: mttLogsAbortCtrl.signal });
+        if (mySeq !== mttLogsReqSeq) return;
         const tbody = $("mttLogsTbody");
         tbody.textContent = "";
         if (!Array.isArray(rows) || !rows.length) {
@@ -7201,6 +7250,7 @@ const adminHTML = `<!doctype html>
           tbody.append(tr);
           return;
         }
+        const frag = document.createDocumentFragment();
         rows.forEach((l) => {
           const tr = document.createElement("tr");
           const ts = l.created_at ? new Date(l.created_at).toLocaleString("zh-CN") : "-";
@@ -7210,8 +7260,9 @@ const adminHTML = `<!doctype html>
             td.textContent = txt;
             tr.append(td);
           });
-          tbody.append(tr);
+          frag.append(tr);
         });
+        tbody.append(frag);
       } catch (_) {}
     }
     $("mttLogRefreshBtn").onclick = () => loadMttLogs();
@@ -7300,7 +7351,34 @@ const adminHTML = `<!doctype html>
       } catch (_) {}
     }
 
+    function applyEmbySettingsForm(s, stats) {
+      if (!s) return;
+      $("embyCfgEnabled").checked = Boolean(s.enabled);
+      $("embyCfgServerUrl").value = s.serverUrl || "";
+      $("embyCfgPublicUrl").value = s.publicUrl || "";
+      $("embyCfgApiKey").value = "";
+      $("embyCfgApiKey").placeholder = s.apiKeySet ? ("已保存：" + (s.apiKeyMasked || "****") + "（留空保持不变）") : "粘贴 Emby API Key";
+      $("embyCfgClearKey").checked = false;
+      $("embyCfgPlayBase").value = s.playBaseUrl || "";
+      $("embyCfgLocalDir").value = s.strmLocalDir || "";
+      $("embyCfgEmbyPath").value = s.strmEmbyPath || "";
+      $("embyCfgLibName").value = s.libraryName || "JAV";
+      $("embyCfgLibId").value = s.libraryId || "";
+      $("embyCfgWriteNfo").checked = s.writeNfo !== false;
+      $("embyCfgWriteArt").checked = s.writeArtwork !== false;
+      $("embyCfgWriteTr").checked = s.writeTrailer !== false;
+      $("embyCfgMediaInfo").checked = s.extractMediaInfo !== false;
+      $("embyCfgSyncMtt").checked = s.autoSyncMtt !== false;
+      $("embyCfgMaxBd").value = s.maxBackdrops ?? 6;
+      if (!$("embyBootLocalDir").value && s.strmLocalDir) $("embyBootLocalDir").value = s.strmLocalDir;
+      if (!$("embyBootPlayBase").value) $("embyBootPlayBase").value = s.playBaseUrl || location.origin;
+      updateEmbyKpis(s, stats);
+    }
+
     $("embySaveBtn").onclick = async () => {
+      const btn = $("embySaveBtn");
+      if (btn.disabled) return;
+      btn.disabled = true;
       try {
         const patch = {
           enabled: $("embyCfgEnabled").checked,
@@ -7323,13 +7401,16 @@ const adminHTML = `<!doctype html>
           patch.apiKey = $("embyCfgApiKey").value.trim();
         }
         const res = await api("/api/emby/settings", { method: "PUT", body: JSON.stringify(patch) });
-        updateEmbyKpis(res.settings, res.stats);
+        applyEmbySettingsForm(res.settings, res.stats);
         toast("Emby 设置已保存");
-        loadEmbySettings();
       } catch (e) { toast("保存失败：" + e.message); }
+      finally { btn.disabled = false; }
     };
 
     $("embyTestBtn").onclick = async () => {
+      const btn = $("embyTestBtn");
+      if (btn.disabled) return;
+      btn.disabled = true;
       const out = $("embyTestOut");
       out.hidden = false;
       out.textContent = "正在检测 Emby 连通性与本地 STRM 目录权限…";
@@ -7352,10 +7433,15 @@ const adminHTML = `<!doctype html>
           " · 本地 STRM 目录 " + (r.strmDirWritable ? "可写 ✓" : ("不可写: " + (r.strmDirError || "权限不足")));
       } catch (e) {
         out.textContent = "检测失败：" + e.message;
-      }
+      } finally { btn.disabled = false; }
     };
 
     $("embySyncBtn").onclick = async () => {
+      const btn = $("embySyncBtn");
+      if (btn.disabled) return;
+      btn.disabled = true;
+      const origTxt = btn.textContent;
+      btn.textContent = "同步中…";
       toast("正在同步 Emby 媒体库索引…");
       try {
         const r = await api("/api/emby/sync", { method: "POST" });
@@ -7364,10 +7450,12 @@ const adminHTML = `<!doctype html>
         toast("Emby 同步完成：扫描 " + (sr.scanned || 0) + " 部，匹配番号 " + (sr.matched || 0) + " 部（" + (sr.elapsedMs || 0) + "ms）");
         loadEmbyItems();
       } catch (e) { toast("同步失败：" + e.message); }
+      finally { btn.disabled = false; btn.textContent = origTxt; }
     };
 
     $("embyProbeAllBtn").onclick = async () => {
       const btn = $("embyProbeAllBtn");
+      if (btn.disabled) return;
       btn.disabled = true;
       btn.textContent = "提取中…";
       try {
@@ -7386,6 +7474,7 @@ const adminHTML = `<!doctype html>
         return;
       }
       const btn = $("embyBootRunBtn");
+      if (btn.disabled) return;
       const out = $("embyBootOut");
       btn.disabled = true;
       btn.textContent = "正在自动初始化 Emby…";
@@ -7401,13 +7490,12 @@ const adminHTML = `<!doctype html>
           strmLocalDir: $("embyBootLocalDir").value.trim(),
           strmEmbyPath: $("embyBootEmbyPath").value.trim() || "/strm",
           playBaseUrl: $("embyBootPlayBase").value.trim() || location.origin,
-          monitorDelaySec: 2,
+          monitorDelaySec: 1,
         };
         const r = await api("/api/emby/bootstrap", { method: "POST", body: JSON.stringify(payload) });
         const steps = (r.result && r.result.steps) || [];
         out.textContent = steps.map((st) => (st.ok ? "✓ " : "⚠ ") + st.step + "：" + st.detail).join("\n");
-        updateEmbyKpis(r.settings, r.stats);
-        loadEmbySettings();
+        applyEmbySettingsForm(r.settings, r.stats);
         toast("Emby 一键初始化并自动对接完成！");
       } catch (e) {
         out.textContent = "初始化失败：" + e.message;
@@ -7420,10 +7508,25 @@ const adminHTML = `<!doctype html>
 
     $("embyCopyComposeBtn").onclick = () => copyText($("embyComposeTpl").textContent, "已复制 Docker Compose 模板");
 
+    let embyItemsAbortCtrl = null;
+    let embyItemsReqSeq = 0;
+    let embyRefreshTimer = null;
+    function scheduleEmbyItemsRefresh(delayMs) {
+      if (embyRefreshTimer) clearTimeout(embyRefreshTimer);
+      embyRefreshTimer = setTimeout(() => {
+        embyRefreshTimer = null;
+        if (currentSection === "emby" && !document.hidden) loadEmbyItems();
+      }, delayMs || 2500);
+    }
+
     async function loadEmbyItems() {
+      if (embyItemsAbortCtrl) embyItemsAbortCtrl.abort();
+      embyItemsAbortCtrl = new AbortController();
+      const mySeq = ++embyItemsReqSeq;
       try {
         const q = encodeURIComponent(($("embyItemQuery").value || "").trim());
-        const r = await api("/api/emby/items?limit=150&q=" + q);
+        const r = await api("/api/emby/items?limit=150&q=" + q, { signal: embyItemsAbortCtrl.signal });
+        if (mySeq !== embyItemsReqSeq) return;
         updateEmbyKpis(null, r.stats);
         const tbody = $("embyItemsTbody");
         tbody.textContent = "";
@@ -7440,6 +7543,7 @@ const adminHTML = `<!doctype html>
           tbody.append(tr);
           return;
         }
+        const frag = document.createDocumentFragment();
         items.forEach((it) => {
           const tr = document.createElement("tr");
           const tdCode = document.createElement("td");
@@ -7470,12 +7574,12 @@ const adminHTML = `<!doctype html>
 
           const tdAct = document.createElement("td");
           tdAct.className = "row";
-          if (it.embyUrl) {
+          if (it.embyUrl && /^https?:\/\//i.test(it.embyUrl)) {
             const openA = document.createElement("a");
             openA.className = "btn btn-sm btn-primary";
             openA.href = it.embyUrl;
             openA.target = "_blank";
-            openA.rel = "noopener";
+            openA.rel = "noopener noreferrer";
             openA.textContent = "打开 Emby";
             tdAct.append(openA);
           }
@@ -7484,57 +7588,67 @@ const adminHTML = `<!doctype html>
           reBtn.className = "btn btn-sm";
           reBtn.textContent = "重刮";
           reBtn.onclick = async () => {
+            if (reBtn.disabled) return;
+            reBtn.disabled = true;
             try {
               await api("/api/emby/ingest", { method: "POST", body: JSON.stringify({ code: it.code, forceRescrape: true }) });
               toast("已触发 " + it.code + " 重新刮削与 Emby 扫库");
-              setTimeout(loadEmbyItems, 2500);
+              scheduleEmbyItemsRefresh(2500);
             } catch (e) { toast("重刮失败：" + e.message); }
+            finally { reBtn.disabled = false; }
           };
           const delBtn = document.createElement("button");
           delBtn.type = "button";
           delBtn.className = "btn btn-sm btn-danger";
           delBtn.textContent = "移除";
           delBtn.onclick = async () => {
+            if (delBtn.disabled) return;
+            delBtn.disabled = true;
             try {
               await api("/api/emby/items/" + encodeURIComponent(it.code), { method: "DELETE" });
               toast("已移除记录 " + it.code);
               loadEmbyItems();
-            } catch (e) { toast("移除失败：" + e.message); }
+            } catch (e) { toast("移除失败：" + e.message); delBtn.disabled = false; }
           };
           tdAct.append(reBtn, delBtn);
           tr.append(tdCode, tdSt, tdTitle, tdFiles, tdMs, tdAct);
-          tbody.append(tr);
+          frag.append(tr);
         });
+        tbody.append(frag);
       } catch (_) {}
     }
     $("embyItemsRefreshBtn").onclick = () => loadEmbyItems();
     $("embyItemQuery").addEventListener("keydown", (e) => { if (e.key === "Enter") loadEmbyItems(); });
     $("embyQuickIngestBtn").onclick = async () => {
+      const btn = $("embyQuickIngestBtn");
+      if (btn.disabled) return;
       const code = ($("embyQuickCode").value || "").trim();
       if (!code) { toast("请输入已入库 115 的番号"); return; }
+      btn.disabled = true;
       try {
         const r = await api("/api/emby/ingest", { method: "POST", body: JSON.stringify({ code }) });
         toast("已触发 " + r.code + " 并发入库 Emby（模式：" + r.mode + "）");
         $("embyQuickCode").value = "";
-        setTimeout(loadEmbyItems, 2500);
+        scheduleEmbyItemsRefresh(2500);
       } catch (e) { toast("触发失败：" + e.message); }
+      finally { btn.disabled = false; }
     };
 
     window.addEventListener("beforeunload", () => {
+      qrPollGen++;
       if (sse) sse.close();
       closePlaylogSSE();
       stopGalMetaPoll();
       if (healthPollTimer) clearTimeout(healthPollTimer);
       if (sseHealthSyncTimer) clearTimeout(sseHealthSyncTimer);
+      if (embyRefreshTimer) clearTimeout(embyRefreshTimer);
     });
     const initHash = (location.hash || "").replace(/^#/, "");
     loadHealth().then(() => {
       if (SECTION_TITLES[initHash]) {
         switchSection(initHash);
-      } else {
-        loadAuth();
       }
-      if (SECTION_TITLES[initHash] && initHash !== "overview") loadAuth();
+      loadAuth();
       connectSSE();
       scheduleHealthPoll();
     });

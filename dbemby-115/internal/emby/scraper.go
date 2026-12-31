@@ -152,10 +152,21 @@ func writeFileAtomic(dstPath string, data []byte, perm os.FileMode) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmpPath := fmt.Sprintf("%s.tmp.%d", dstPath, time.Now().UnixNano())
-	if err := os.WriteFile(tmpPath, data, perm); err != nil {
+	tmp, err := os.CreateTemp(dir, filepath.Base(dstPath)+".tmp-*")
+	if err != nil {
 		return err
 	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	_ = os.Chmod(tmpPath, perm)
 	if err := os.Rename(tmpPath, dstPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return err

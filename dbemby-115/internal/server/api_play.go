@@ -474,13 +474,16 @@ func is115FileNotFoundErr(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	// Never prune on transient network, auth, or WAF errors.
-	for _, transient := range []string{"timeout", "deadline", "eof", "connection", "waf", "403", "401", "登录", "cookie", "rate", "限流"} {
+	// Never prune local media index on transient network, auth/session expiry (including 115 errno 990001), or WAF errors!
+	for _, transient := range []string{
+		"timeout", "deadline", "eof", "connection", "waf", "403", "401", "405", "429",
+		"登录", "cookie", "rate", "限流", "990001", "not login", "kicked out", "session exited", "credential invalid",
+	} {
 		if strings.Contains(msg, transient) {
 			return false
 		}
 	}
-	for _, marker := range []string{"70005", "990001", "文件不存在", "已被删除", "not exist", "file not found", "pickcode invalid"} {
+	for _, marker := range []string{"70005", "231011", "50003", "50015", "文件不存在", "已被删除", "not exist", "file not found", "pickcode invalid"} {
 		if strings.Contains(msg, marker) {
 			return true
 		}
@@ -538,8 +541,12 @@ func (s *Server) handlePlayRedirect(w http.ResponseWriter, r *http.Request) {
 		fileName = it.FileName
 	}
 
-	if r.URL.Query().Get("refresh") == "1" && (exists || s.isAuthenticated(r)) {
-		s.resolver.InvalidatePickCode(pc)
+	var queryVals url.Values
+	if r.URL.RawQuery != "" {
+		queryVals = r.URL.Query()
+		if queryVals.Get("refresh") == "1" && (exists || s.isAuthenticated(r)) {
+			s.resolver.InvalidatePickCode(pc)
+		}
 	}
 	ua := strings.TrimSpace(r.Header.Get("User-Agent"))
 	recordUA := exists && isLikelyPlayerUA(ua)
@@ -560,7 +567,7 @@ func (s *Server) handlePlayRedirect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	elapsedMs := time.Since(started).Milliseconds()
-	forceProxy := r.URL.Query().Get("proxy") == "1"
+	forceProxy := queryVals != nil && queryVals.Get("proxy") == "1"
 	if res.RequiresCookie || forceProxy {
 		log.Printf("PLAY PROXY %s | cache=%v | %dms | UA=%s", pc, hit, elapsedMs, ua)
 		status := media.StreamProxy(w, r, res, fileName)

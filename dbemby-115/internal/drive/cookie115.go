@@ -744,6 +744,15 @@ func (c *CookieClient) clearFolderCache() {
 	c.folderMu.Unlock()
 }
 
+func (c *CookieClient) deleteCachedPath(key string) {
+	if key == "" {
+		return
+	}
+	c.folderMu.Lock()
+	delete(c.folderCache, key)
+	c.folderMu.Unlock()
+}
+
 // evictFolderIDs invalidates cached folder entries matching ids.
 // Crucially, "path:" full-path caches are only cleared when at least one mutated ID is actually a known cached folder
 // (preventing routine video-file renames/deletes from wiping /nsfw/dbemby & A..Z directory caches!).
@@ -923,6 +932,7 @@ func (c *CookieClient) CreateFolderPath(ctx context.Context, parentID, relPath s
 		}
 	}
 
+	retriedStaleParent := false
 	for idx := startIdx; idx < len(segs); idx++ {
 		seg := strings.TrimSpace(segs[idx])
 		if seg == "" {
@@ -945,6 +955,21 @@ func (c *CookieClient) CreateFolderPath(ctx context.Context, parentID, relPath s
 				c.markEmptyDir(cid)
 			}
 			cur = cid
+			continue
+		}
+		// If cached parent folder was externally deleted on 115 (70005 / ErrNotExist), evict & rebuild cleanly once.
+		if !retriedStaleParent && cur != "0" && (errors.Is(err, driver.ErrNotExist) || strings.Contains(err.Error(), "70005") || strings.Contains(strings.ToLower(err.Error()), "not exist")) {
+			c.evictFolderIDs(cur)
+			c.deleteCachedPath("path:" + cleanRel)
+			if len(segs) > 1 {
+				c.deleteCachedPath("path:" + strings.Join(segs[:len(segs)-1], "/"))
+			}
+			cur = strings.TrimSpace(parentID)
+			if cur == "" {
+				cur = "0"
+			}
+			idx = -1
+			retriedStaleParent = true
 			continue
 		}
 		// If folder already exists (err_no 20004 / ErrExist): resolve immediately and warm all sibling dirs in cache!
@@ -1076,10 +1101,14 @@ func (c *CookieClient) listFilesInternal(ctx context.Context, cid string, showDi
 			continue
 		}
 		if checkErr != nil {
+			if cid != "0" && (errors.Is(checkErr, driver.ErrNotExist) || strings.Contains(checkErr.Error(), "70005")) {
+				c.evictFolderIDs(cid)
+			}
 			return nil, c.wrapAuthErr(checkErr)
 		}
 		// CRITICAL safety guard: never fall back to root "0" if cid no longer exists!
 		if cid != "0" && string(result.CategoryID) != "" && string(result.CategoryID) != cid {
+			c.evictFolderIDs(cid)
 			return nil, fmt.Errorf("[70005] 文件不存在或已删除 (cid=%s, got=%s)", cid, result.CategoryID)
 		}
 		for _, raw := range result.Files {
@@ -2288,8 +2317,8 @@ func (c *CookieClient) GetDownloadURL(ctx context.Context, pickCode, userAgent s
 	if err != nil {
 		wrapped := c.wrapAuthErrForGen(gen, err)
 		low := strings.ToLower(err.Error())
-		// Never double-hit 115 Android fallback on WAF, expired auth, or deleted file (70005).
-		if isAuthExpiredError(err) || strings.Contains(low, "status 405") || strings.Contains(low, "http 405") || strings.Contains(low, "status 429") || strings.Contains(low, "invalid character '<'") || strings.Contains(low, "70005") {
+		// Never double-hit 115 Android fallback on WAF, expired auth, or deleted file (70005/231011/50003/50015).
+		if isAuthExpiredError(err) || strings.Contains(low, "status 405") || strings.Contains(low, "http 405") || strings.Contains(low, "status 429") || strings.Contains(low, "invalid character '<'") || strings.Contains(low, "70005") || strings.Contains(low, "231011") || strings.Contains(low, "50003") || strings.Contains(low, "50015") {
 			return nil, wrapped
 		}
 		err = wrapped
