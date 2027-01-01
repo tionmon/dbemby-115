@@ -266,6 +266,39 @@ func (r *Resolver) SetGraphQLURL(u string) {
 	r.mu.Unlock()
 }
 
+// Close releases idle HTTP connections across direct and pooled proxy clients on server shutdown.
+func (r *Resolver) Close() {
+	if r == nil {
+		return
+	}
+	if r.httpClient != nil {
+		r.httpClient.CloseIdleConnections()
+	}
+	if r.streamCli != nil {
+		r.streamCli.CloseIdleConnections()
+	}
+	r.mu.Lock()
+	for _, c := range r.forwardClients {
+		if c != nil {
+			c.CloseIdleConnections()
+		}
+	}
+	r.forwardClients = make(map[string]*http.Client)
+	for _, c := range r.forwardStreamClis {
+		if c != nil {
+			c.CloseIdleConnections()
+		}
+	}
+	r.forwardStreamClis = make(map[string]*http.Client)
+	for _, c := range r.proxyStreamClis {
+		if c != nil {
+			c.CloseIdleConnections()
+		}
+	}
+	r.proxyStreamClis = make(map[string]*http.Client)
+	r.mu.Unlock()
+}
+
 // UpdateNetworkConfig updates proxy settings live without restarting the server.
 func (r *Resolver) UpdateNetworkConfig(cfg NetworkConfig) {
 	r.mu.Lock()
@@ -464,7 +497,7 @@ func isMatchingFanzaContent(det *fanzaDetail, normCode, series string, numInt in
 
 func isForwardProxyURL(raw, proxyToken string) bool {
 	s := strings.TrimSpace(raw)
-	if s == "" || strings.Contains(s, "{url}") || strings.TrimSpace(proxyToken) != "" {
+	if s == "" || strings.Contains(s, "{url}") {
 		return false
 	}
 	u, err := url.Parse(s)
@@ -475,6 +508,9 @@ func isForwardProxyURL(raw, proxyToken string) bool {
 	case "socks5", "socks5h":
 		return true
 	case "http", "https":
+		if strings.TrimSpace(proxyToken) != "" {
+			return false
+		}
 		if u.Path != "" && u.Path != "/" {
 			return false
 		}
@@ -539,7 +575,17 @@ func (r *Resolver) getForwardHTTPClient(proxyRaw string) (*http.Client, error) {
 	}
 	c := &http.Client{Timeout: 15 * time.Second, Transport: tr}
 	r.mu.Lock()
+	if existing, ok := r.forwardClients[key]; ok {
+		r.mu.Unlock()
+		tr.CloseIdleConnections()
+		return existing, nil
+	}
 	if len(r.forwardClients) >= 16 {
+		for _, old := range r.forwardClients {
+			if old != nil {
+				old.CloseIdleConnections()
+			}
+		}
 		r.forwardClients = make(map[string]*http.Client)
 	}
 	r.forwardClients[key] = c
@@ -573,7 +619,17 @@ func (r *Resolver) getForwardStreamClient(proxyRaw string) (*http.Client, error)
 		},
 	}
 	r.mu.Lock()
+	if existing, ok := r.forwardStreamClis[key]; ok {
+		r.mu.Unlock()
+		tr.CloseIdleConnections()
+		return existing, nil
+	}
 	if len(r.forwardStreamClis) >= 16 {
+		for _, old := range r.forwardStreamClis {
+			if old != nil {
+				old.CloseIdleConnections()
+			}
+		}
 		r.forwardStreamClis = make(map[string]*http.Client)
 	}
 	r.forwardStreamClis[key] = c

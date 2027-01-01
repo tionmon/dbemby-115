@@ -688,6 +688,9 @@ func normalizePosterForEmby(raw []byte) []byte {
 }
 
 func imageDimensions(raw []byte) (int, int) {
+	if meta, err := mttlite.InspectImage(raw, 0, 0); err == nil && meta.Width > 0 && meta.Height > 0 {
+		return meta.Width, meta.Height
+	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil {
 		return 0, 0
@@ -814,6 +817,10 @@ func (s *Service) writeWorkAssets(ctx context.Context, cfg Config, work *Scraped
 					if forceOverwrite || !fileExistsNonEmpty(thumbPath) {
 						_ = writeFileAtomic(thumbPath, raw, 0o644)
 					}
+				} else {
+					fanartMu.Lock()
+					fanartNeedsHD = true
+					fanartMu.Unlock()
 				}
 			}()
 		} else {
@@ -1001,7 +1008,14 @@ func WriteSTRMFiles(strmLocalDir, rawCode string, items []media.Item, playBaseUR
 			if part <= 0 {
 				part = i + 1
 			}
-			name = fmt.Sprintf("%s-cd%d.strm", code, part)
+			for {
+				cand := fmt.Sprintf("%s-cd%d.strm", code, part)
+				if _, exists := writtenSet[strings.ToLower(cand)]; !exists {
+					name = cand
+					break
+				}
+				part++
+			}
 		}
 		fileName := strings.TrimSpace(it.FileName)
 		if fileName == "" {

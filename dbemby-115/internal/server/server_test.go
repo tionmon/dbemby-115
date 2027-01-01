@@ -937,3 +937,68 @@ func jsonNumber(v uint64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+func TestWorkDelete115AndSafetyGuard(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := media.OpenStore(filepath.Join(tmp, "del_test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	md := &mockDrive{}
+	resolver := media.NewResolver(store, md)
+	srv := server.New(config.Config{
+		DBPath:   filepath.Join(tmp, "del_test.db"),
+		APIToken: "del-secret",
+		Root:     "nsfw/dbemby",
+	}, md, store, resolver, nil)
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	_, err = store.UpsertItems([]media.Item{
+		{PickCode: "pc_outside", Code: "SAFE-001", FileID: "fid_outside", FileName: "SAFE-001.mp4", WebDAVPath: "/personal/docs/SAFE-001.mp4", FileSize: 2 << 30},
+		{PickCode: "pc_vr1", Code: "VRTM-999", FileID: "fid_vr1", FileName: "VRTM-999-CD1.mp4", WebDAVPath: "/nsfw/dbemby/V/VRTM-999/VRTM-999-CD1.mp4", FileSize: 3 << 30, PartIndex: 1, IsVR: true},
+		{PickCode: "pc_vr2", Code: "VRTM-999", FileID: "fid_vr2", FileName: "VRTM-999-CD2.mp4", WebDAVPath: "/nsfw/dbemby/V/VRTM-999/VRTM-999-CD2.mp4", FileSize: 3 << 30, PartIndex: 2, IsVR: true},
+	})
+	if err != nil {
+		t.Fatalf("seed items: %v", err)
+	}
+
+	postDel := func(body string) (*http.Response, map[string]any) {
+		t.Helper()
+		req, _ := http.NewRequest("POST", ts.URL+"/api/work/delete", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer del-secret")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /api/work/delete: %v", err)
+		}
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		return resp, out
+	}
+
+	// 1. Archive-root boundary guard MUST reject deleting 115 files outside /nsfw/dbemby/
+	r1, _ := postDel(`{"code":"SAFE-001","deleteLocal":true,"deleteEmby":false,"delete115":true}`)
+	if r1.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting outside-root 115 delete, got %d", r1.StatusCode)
+	}
+	if len(md.deletedIDs) != 0 || len(store.LookupByCode("SAFE-001")) != 1 {
+		t.Fatalf("outside-root file should not be touched on 115 or local: deletedIDs=%v", md.deletedIDs)
+	}
+
+	// 2. Deleting whole multi-part VR work under /nsfw/dbemby/ deletes both files + empty work folder ("root1")
+	r2, out2 := postDel(`{"code":"VRTM-999","deleteLocal":true,"deleteEmby":true,"delete115":true}`)
+	if r2.StatusCode != http.StatusOK || out2["ok"] != true {
+		t.Fatalf("expected 200 deleting VRTM-999, got %d %+v", r2.StatusCode, out2)
+	}
+	if out2["deleted115Files"] != float64(2) || out2["deleted115Folder"] != true || out2["deletedLocal"] != float64(2) {
+		t.Fatalf("unexpected delete summary: %+v", out2)
+	}
+	if len(md.deletedIDs) != 3 || len(store.LookupByCode("VRTM-999")) != 0 {
+		t.Fatalf("expected 2 files + 1 empty folder deleted on 115 and 0 left in store, got deletedIDs=%v", md.deletedIDs)
+	}
+}

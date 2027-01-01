@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"dbemby-115/internal/media"
 )
 
 // ServerInfo mirrors Emby GET /System/Info response.
@@ -393,6 +395,7 @@ func (c *Client) findMovieByCodeInternal(ctx context.Context, serverURL, apiKey,
 	const itemFields = "ProviderIds,Path,SortName,ImageTags,BackdropImageTags,LocalTrailerCount,PartCount,MediaStreams,RunTimeTicks"
 	wantDir := strings.ToLower(strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(embyFolderPath), `\`, "/"), "/"))
 	wantCode := strings.ToUpper(strings.TrimSpace(code))
+	wantCanon := media.CanonicalCodeKey(wantCode)
 
 	matchMovie := func(items []EmbyMovieItem) *EmbyMovieItem {
 		for i := range items {
@@ -402,12 +405,10 @@ func (c *Client) findMovieByCodeInternal(ctx context.Context, serverURL, apiKey,
 				return it
 			}
 		}
-		if wantCode != "" {
+		if wantCanon != "" {
 			for i := range items {
 				it := &items[i]
-				if strings.Contains(strings.ToUpper(it.Path), wantCode) ||
-					strings.Contains(strings.ToUpper(it.Name), wantCode) ||
-					strings.Contains(strings.ToUpper(it.SortName), wantCode) {
+				if got := extractMovieCode(it); got != "" && media.CanonicalCodeKey(got) == wantCanon {
 					return it
 				}
 			}

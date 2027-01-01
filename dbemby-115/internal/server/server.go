@@ -35,7 +35,7 @@ import (
 	"dbemby-115/internal/translate"
 )
 
-const Version = "1.8.4"
+const Version = "1.8.5"
 
 const metaKeyAPIToken = "api_token_v1"
 
@@ -223,6 +223,9 @@ func (s *Server) Close() {
 	if s.resolver != nil {
 		s.resolver.Close()
 	}
+	if s.trailer != nil {
+		s.trailer.Close()
+	}
 	if s.emby != nil {
 		s.emby.Close()
 	}
@@ -269,6 +272,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/sync", s.requireAuth(s.handleSync))
 	s.mux.HandleFunc("GET /api/items", s.requireAuth(s.handleListItems))
 	s.mux.HandleFunc("DELETE /api/item/{pickcode}", s.requireAuth(s.handleDeleteItem))
+	s.mux.HandleFunc("POST /api/work/delete", s.requireAuth(s.handleWorkDelete))
 
 	// Server-side 3-stage FANZA Trailer Resolver, SQLite Cache & Optional Video Proxy
 	s.mux.HandleFunc("GET /api/trailer", s.handleTrailerResolve)

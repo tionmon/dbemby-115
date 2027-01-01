@@ -277,18 +277,23 @@ func (c *CookieClient) waitRate(ctx context.Context) error {
 	return c.limiter.Wait(ctx)
 }
 
-func (c *CookieClient) getClient() (*driver.Pan115Client, error) {
+func (c *CookieClient) getClientWithGen() (*driver.Pan115Client, uint64, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if !c.loggedIn || c.raw == nil {
-		return nil, errors.New("115 尚未登录，请访问 /admin 扫码或导入 Cookie")
+		return nil, c.authGen, errors.New("115 尚未登录，请访问 /admin 扫码或导入 Cookie")
 	}
 	// Return an isolated shallow Pan115Client sharing the connection pool (resty.Client)
 	// so concurrent goroutines never race on 115driver's mutable c.Request / c.UserID fields!
 	return &driver.Pan115Client{
 		Client: c.raw.Client,
 		UserID: c.userID,
-	}, nil
+	}, c.authGen, nil
+}
+
+func (c *CookieClient) getClient() (*driver.Pan115Client, error) {
+	cli, _, err := c.getClientWithGen()
+	return cli, err
 }
 
 func (c *CookieClient) Mode() string { return "cookie" }
@@ -772,18 +777,34 @@ func (c *CookieClient) evictFolderIDs(ids ...string) {
 	c.folderMu.Lock()
 	defer c.folderMu.Unlock()
 	folderMutated := false
-	for k, cf := range c.folderCache {
-		if _, hit := drop[cf.cid]; hit {
-			delete(c.folderCache, k)
-			folderMutated = true
-			continue
-		}
-		for id := range drop {
-			if strings.HasPrefix(k, id+"/") {
+	// Transitively evict any descendant folder entries (e.g. cidA/sub1 -> cidB, cidB/sub2 -> cidC).
+	for {
+		expanded := false
+		for k, cf := range c.folderCache {
+			hit := false
+			if _, ok := drop[cf.cid]; ok {
+				hit = true
+			} else {
+				for id := range drop {
+					if strings.HasPrefix(k, id+"/") {
+						hit = true
+						break
+					}
+				}
+			}
+			if hit {
 				delete(c.folderCache, k)
 				folderMutated = true
-				break
+				if cf.cid != "" {
+					if _, seen := drop[cf.cid]; !seen {
+						drop[cf.cid] = struct{}{}
+						expanded = true
+					}
+				}
 			}
+		}
+		if !expanded {
+			break
 		}
 	}
 	if folderMutated {
@@ -842,7 +863,11 @@ func (c *CookieClient) putCachedFolder(key, cid string) {
 }
 
 func (c *CookieClient) FindFolderByPath(ctx context.Context, folderPath string) (string, error) {
-	cli, err := c.getClient()
+	return c.findFolderByPathInternal(ctx, folderPath, true)
+}
+
+func (c *CookieClient) findFolderByPathInternal(ctx context.Context, folderPath string, cacheResult bool) (string, error) {
+	cli, gen, err := c.getClientWithGen()
 	if err != nil {
 		return "", err
 	}
@@ -850,8 +875,10 @@ func (c *CookieClient) FindFolderByPath(ctx context.Context, folderPath string) 
 	if clean == "" {
 		return "0", nil
 	}
-	if cid := c.getCachedFolder("path:" + clean); cid != "" {
-		return cid, nil
+	if cacheResult {
+		if cid := c.getCachedFolder("path:" + clean); cid != "" {
+			return cid, nil
+		}
 	}
 	if err := c.waitRate(ctx); err != nil {
 		return "", err
@@ -860,13 +887,21 @@ func (c *CookieClient) FindFolderByPath(ctx context.Context, folderPath string) 
 	if err == nil && resp != nil {
 		cid := strings.TrimSpace(string(resp.CategoryID))
 		if cid != "" && cid != "0" {
-			c.putCachedFolder("path:"+clean, cid)
+			if cacheResult {
+				c.putCachedFolder("path:"+clean, cid)
+			}
 			return cid, nil
 		}
 		// DirName2CID succeeded cleanly with id=0 -> folder genuinely does not exist; DO NOT waste 4 ListFiles calls walking root!
 		return "", nil
 	}
-	// Fallback walk ONLY when DirName2CID returned a transport/API error
+	if err != nil {
+		wrapped := c.wrapAuthErrForGen(gen, err)
+		if isAuthExpiredError(err) || strings.Contains(wrapped.Error(), "风控") || ctx.Err() != nil {
+			return "", wrapped
+		}
+	}
+	// Fallback walk ONLY when DirName2CID returned a non-auth transport/API error
 	cur := "0"
 	for _, seg := range strings.Split(clean, "/") {
 		if seg == "" {
@@ -901,7 +936,7 @@ func (c *CookieClient) FindFolderByPath(ctx context.Context, folderPath string) 
 }
 
 func (c *CookieClient) CreateFolderPath(ctx context.Context, parentID, relPath string) (string, error) {
-	cli, err := c.getClient()
+	cli, gen, err := c.getClientWithGen()
 	if err != nil {
 		return "", err
 	}
@@ -975,7 +1010,8 @@ func (c *CookieClient) CreateFolderPath(ctx context.Context, parentID, relPath s
 		// If folder already exists (err_no 20004 / ErrExist): resolve immediately and warm all sibling dirs in cache!
 		if isAlreadyExistError(err) {
 			if isLeaf && parentID == "0" {
-				if existing, fErr := c.FindFolderByPath(ctx, cleanRel); fErr == nil && existing != "" {
+				// Never cache leaf work folders in folderCache so external deletion on 115 never causes 30m 70005s.
+				if existing, fErr := c.findFolderByPathInternal(ctx, cleanRel, false); fErr == nil && existing != "" {
 					return existing, nil
 				}
 			}
@@ -1000,7 +1036,7 @@ func (c *CookieClient) CreateFolderPath(ctx context.Context, parentID, relPath s
 				continue
 			}
 		}
-		return "", fmt.Errorf("创建目录 %s 失败: %w", seg, err)
+		return "", fmt.Errorf("创建目录 %s 失败: %w", seg, c.wrapAuthErrForGen(gen, err))
 	}
 	return cur, nil
 }
@@ -1031,7 +1067,7 @@ func isTransientNetErr(err error) bool {
 }
 
 func (c *CookieClient) listFilesInternal(ctx context.Context, cid string, showDir string, maxPages int) ([]FileItem, error) {
-	cli, err := c.getClient()
+	cli, gen, err := c.getClientWithGen()
 	if err != nil {
 		return nil, err
 	}
@@ -1104,7 +1140,7 @@ func (c *CookieClient) listFilesInternal(ctx context.Context, cid string, showDi
 			if cid != "0" && (errors.Is(checkErr, driver.ErrNotExist) || strings.Contains(checkErr.Error(), "70005")) {
 				c.evictFolderIDs(cid)
 			}
-			return nil, c.wrapAuthErr(checkErr)
+			return nil, c.wrapAuthErrForGen(gen, checkErr)
 		}
 		// CRITICAL safety guard: never fall back to root "0" if cid no longer exists!
 		if cid != "0" && string(result.CategoryID) != "" && string(result.CategoryID) != cid {
@@ -1188,7 +1224,7 @@ func (c *CookieClient) GetFolderTree(ctx context.Context, cid string, depth int)
 }
 
 func (c *CookieClient) GetFileDetail(ctx context.Context, fileID string) (*FileDetail, error) {
-	cli, err := c.getClient()
+	cli, gen, err := c.getClientWithGen()
 	if err != nil {
 		return nil, err
 	}
@@ -1211,7 +1247,7 @@ func (c *CookieClient) GetFileDetail(ctx context.Context, fileID string) (*FileD
 				}, nil
 			}
 		}
-		return nil, c.wrapAuthErr(err)
+		return nil, c.wrapAuthErrForGen(gen, err)
 	}
 	paths := make([]string, 0, len(st.Parents))
 	for _, p := range st.Parents {
@@ -1233,14 +1269,11 @@ func (c *CookieClient) GetFileDetail(ctx context.Context, fileID string) (*FileD
 // AddOfflineDownload calls 115's lixianssp add_task_urls with full per-item error inspection
 // (avoiding 115driver's silent drop of per-task state=false / errcode / error_msg).
 func (c *CookieClient) AddOfflineDownload(ctx context.Context, magnetOrURL, saveDirID string) (string, error) {
-	cli, err := c.getClient()
+	cli, gen, err := c.getClientWithGen()
 	if err != nil {
 		return "", err
 	}
 	if cli.UserID <= 0 {
-		c.mu.RLock()
-		gen := c.authGen
-		c.mu.RUnlock()
 		if err := c.waitRate(ctx); err != nil {
 			return "", err
 		}
@@ -1288,7 +1321,7 @@ func (c *CookieClient) AddOfflineDownload(ctx context.Context, magnetOrURL, save
 		return "", wafErr
 	}
 	if err := driver.CheckErr(err, &result, resp); err != nil {
-		return "", c.wrapAuthErr(err)
+		return "", c.wrapAuthErrForGen(gen, err)
 	}
 	decoded, err := m115.Decode(string(result.EncodedData), key)
 	if err != nil {
@@ -1668,6 +1701,9 @@ func parseRawOfflineTask(raw rawOfflineTaskItem) (OfflineTask, bool, int64) {
 }
 
 func (c *CookieClient) fetchRawOfflineTaskList(ctx context.Context, cli *driver.Pan115Client, page int) (*rawOfflineListResp, error) {
+	c.mu.RLock()
+	gen := c.authGen
+	c.mu.RUnlock()
 	pageStr := strconv.Itoa(page)
 	uid := c.resolveNumericUID(ctx, cli)
 
@@ -1715,7 +1751,7 @@ func (c *CookieClient) fetchRawOfflineTaskList(ctx context.Context, cli *driver.
 		return nil, wafErr
 	}
 	if err != nil {
-		return nil, c.wrapAuthErr(err)
+		return nil, c.wrapAuthErrForGen(gen, err)
 	}
 	if !rawResp.State {
 		msg := strings.TrimSpace(string(rawResp.ErrorMsg))
@@ -1725,7 +1761,7 @@ func (c *CookieClient) fetchRawOfflineTaskList(ctx context.Context, cli *driver.
 		if msg == "" {
 			msg = fmt.Sprintf("errno=%d errcode=%d", rawResp.ErrNo, rawResp.ErrCode)
 		}
-		return nil, c.wrapAuthErr(fmt.Errorf("获取 115 离线任务列表失败: %s", msg))
+		return nil, c.wrapAuthErrForGen(gen, fmt.Errorf("获取 115 离线任务列表失败: %s", msg))
 	}
 	return &rawResp, nil
 }
@@ -2120,7 +2156,7 @@ func (c *CookieClient) deleteOfflineTaskNow(ctx context.Context, cleanHash strin
 }
 
 func (c *CookieClient) MoveFiles(ctx context.Context, fileIDs []string, toCID string) error {
-	cli, err := c.getClient()
+	cli, gen, err := c.getClientWithGen()
 	if err != nil {
 		return err
 	}
@@ -2149,16 +2185,16 @@ func (c *CookieClient) MoveFiles(ctx context.Context, fileIDs []string, toCID st
 			}
 			mErr = cli.Move(toCID, chunk...)
 		}
-		if err := c.wrapAuthErr(mErr); err != nil {
+		if err := c.wrapAuthErrForGen(gen, mErr); err != nil {
 			return err
 		}
+		c.evictFolderIDs(chunk...)
 	}
-	c.evictFolderIDs(fileIDs...)
 	return nil
 }
 
 func (c *CookieClient) RenameFile(ctx context.Context, fileID, newName string) error {
-	cli, err := c.getClient()
+	cli, gen, err := c.getClientWithGen()
 	if err != nil {
 		return err
 	}
@@ -2177,7 +2213,7 @@ func (c *CookieClient) RenameFile(ctx context.Context, fileID, newName string) e
 		}
 		rErr = cli.Rename(fileID, newName)
 	}
-	err = c.wrapAuthErr(rErr)
+	err = c.wrapAuthErrForGen(gen, rErr)
 	if err == nil {
 		c.evictFolderIDs(fileID)
 	}
@@ -2185,7 +2221,7 @@ func (c *CookieClient) RenameFile(ctx context.Context, fileID, newName string) e
 }
 
 func (c *CookieClient) BatchRename(ctx context.Context, renames map[string]string) error {
-	cli, err := c.getClient()
+	cli, gen, err := c.getClientWithGen()
 	if err != nil {
 		return err
 	}
@@ -2201,9 +2237,6 @@ func (c *CookieClient) BatchRename(ctx context.Context, renames map[string]strin
 	for id := range renames {
 		ids = append(ids, id)
 	}
-	c.mu.RLock()
-	gen := c.authGen
-	c.mu.RUnlock()
 
 	const chunkSize = 50
 	for i := 0; i < len(ids); i += chunkSize {
@@ -2252,13 +2285,13 @@ func (c *CookieClient) BatchRename(ctx context.Context, renames map[string]strin
 		if err := c.wrapAuthErrForGen(gen, driver.CheckErr(reqErr, &result, resp)); err != nil {
 			return err
 		}
+		c.evictFolderIDs(chunk...)
 	}
-	c.evictFolderIDs(ids...)
 	return nil
 }
 
 func (c *CookieClient) DeleteFiles(ctx context.Context, fileIDs []string, _ string) error {
-	cli, err := c.getClient()
+	cli, gen, err := c.getClientWithGen()
 	if err != nil {
 		return err
 	}
@@ -2275,8 +2308,21 @@ func (c *CookieClient) DeleteFiles(ctx context.Context, fileIDs []string, _ stri
 		if err := c.waitRate(ctx); err != nil {
 			return err
 		}
-		dErr := cli.Delete(chunk...)
-		if dErr != nil && isTransientNetErr(dErr) {
+		form := make(map[string]string, len(chunk))
+		for idx, id := range chunk {
+			form[fmt.Sprintf("fid[%d]", idx)] = id
+		}
+		var result driver.BasicResp
+		req := cli.NewRequest().
+			SetContext(ctx).
+			SetFormData(form).
+			ForceContentType("application/json;charset=UTF-8").
+			SetResult(&result)
+		resp, reqErr := req.Post(driver.ApiFileDelete)
+		if wafErr := c.checkWAF(resp); wafErr != nil {
+			return wafErr
+		}
+		if reqErr != nil && isTransientNetErr(reqErr) {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -2285,13 +2331,22 @@ func (c *CookieClient) DeleteFiles(ctx context.Context, fileIDs []string, _ stri
 			if err := c.waitRate(ctx); err != nil {
 				return err
 			}
-			dErr = cli.Delete(chunk...)
+			result = driver.BasicResp{}
+			req2 := cli.NewRequest().
+				SetContext(ctx).
+				SetFormData(form).
+				ForceContentType("application/json;charset=UTF-8").
+				SetResult(&result)
+			resp, reqErr = req2.Post(driver.ApiFileDelete)
+			if wafErr := c.checkWAF(resp); wafErr != nil {
+				return wafErr
+			}
 		}
-		if err := c.wrapAuthErr(dErr); err != nil {
+		if err := c.wrapAuthErrForGen(gen, driver.CheckErr(reqErr, &result, resp)); err != nil {
 			return err
 		}
+		c.evictFolderIDs(chunk...)
 	}
-	c.evictFolderIDs(fileIDs...)
 	return nil
 }
 
@@ -2372,7 +2427,7 @@ func (c *CookieClient) UploadFile(ctx context.Context, dirID, fileName string, d
 	if len(data) == 0 {
 		return errors.New("upload data is empty")
 	}
-	cli, err := c.getClient()
+	cli, gen, err := c.getClientWithGen()
 	if err != nil {
 		return err
 	}
@@ -2380,7 +2435,7 @@ func (c *CookieClient) UploadFile(ctx context.Context, dirID, fileName string, d
 		return err
 	}
 	if err := cli.RapidUploadOrByOSS(cleanDir, cleanName, int64(len(data)), bytes.NewReader(data)); err != nil {
-		return c.wrapAuthErr(err)
+		return c.wrapAuthErrForGen(gen, err)
 	}
 	return nil
 }

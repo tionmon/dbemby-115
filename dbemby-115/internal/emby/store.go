@@ -101,7 +101,7 @@ func (s *Store) reload() error {
 	if s.readDB == nil {
 		return nil
 	}
-	rows, err := s.readDB.Query(`SELECT code, emby_item_id, server_id, strm_dir, strm_files_json, trailer_url, title, scraped_source, media_info, status, error_msg, last_elapsed_ms, updated_at FROM emby_items`)
+	rows, err := s.readDB.Query(`SELECT code, emby_item_id, server_id, strm_dir, strm_files_json, trailer_url, title, scraped_source, media_info, status, error_msg, last_elapsed_ms, updated_at FROM emby_items ORDER BY updated_at ASC`)
 	if err != nil {
 		return err
 	}
@@ -270,6 +270,12 @@ func (s *Store) Upsert(rec ItemRecord) error {
 	// Keep writeMu across SQLite commit + brief RAM update so DB & RAM stay strictly linearizable.
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	canon := media.CanonicalCodeKey(norm)
+	s.mu.RLock()
+	if prev, ok := s.byCanon[canon]; ok && prev.Code != "" {
+		rec.Code = prev.Code
+	}
+	s.mu.RUnlock()
 	if s.db != nil {
 		if _, err := s.db.Exec(embyUpsertSQL,
 			rec.Code, rec.EmbyItemID, rec.ServerID, rec.StrmDir, string(filesJSON),
@@ -279,7 +285,6 @@ func (s *Store) Upsert(rec ItemRecord) error {
 			return err
 		}
 	}
-	canon := media.CanonicalCodeKey(norm)
 	s.mu.Lock()
 	mergeRecordIntoRAMLocked(s.byCanon, canon, rec)
 	s.mu.Unlock()
@@ -326,6 +331,13 @@ func (s *Store) UpsertBatch(records []ItemRecord) error {
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	s.mu.RLock()
+	for i := range prepped {
+		if prev, ok := s.byCanon[prepped[i].canon]; ok && prev.Code != "" {
+			prepped[i].rec.Code = prev.Code
+		}
+	}
+	s.mu.RUnlock()
 	if s.db != nil {
 		tx, err := s.db.Begin()
 		if err != nil {
@@ -361,6 +373,93 @@ func (s *Store) UpsertBatch(records []ItemRecord) error {
 	return nil
 }
 
+// UpdateMediaInfoIfExists atomically updates media_info ONLY if the item still exists in store
+// (and matches expectItemID when non-empty), preventing background probes from resurrecting deleted rows.
+func (s *Store) UpdateMediaInfoIfExists(rawCode, expectItemID, mediaInfo string) (bool, error) {
+	norm := media.NormalizeCode(rawCode)
+	canon := media.CanonicalCodeKey(norm)
+	label := strings.TrimSpace(mediaInfo)
+	if canon == "" || label == "" {
+		return false, nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	s.mu.RLock()
+	prev, ok := s.byCanon[canon]
+	s.mu.RUnlock()
+	if !ok {
+		return false, nil
+	}
+	if expectItemID != "" && prev.EmbyItemID != "" && prev.EmbyItemID != expectItemID {
+		return false, nil
+	}
+	now := time.Now().UnixMilli()
+	if s.db != nil {
+		if _, err := s.db.Exec(`UPDATE emby_items SET media_info = ?, updated_at = ? WHERE code = ?`, label, now, prev.Code); err != nil {
+			return false, err
+		}
+	}
+	s.mu.Lock()
+	if cur, still := s.byCanon[canon]; still {
+		cur.MediaInfo = label
+		cur.UpdatedAt = now
+		s.byCanon[canon] = cur
+	}
+	s.mu.Unlock()
+	return true, nil
+}
+
+// PruneMissingReady removes local "ready" rows absent from presentCanons after a full Emby library sync.
+func (s *Store) PruneMissingReady(presentCanons map[string]struct{}) (int, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	var staleCanons []string
+	var staleCodes []string
+	s.mu.RLock()
+	for canon, rec := range s.byCanon {
+		if rec.Status != "ready" {
+			continue
+		}
+		if _, keep := presentCanons[canon]; !keep {
+			staleCanons = append(staleCanons, canon)
+			staleCodes = append(staleCodes, rec.Code)
+		}
+	}
+	s.mu.RUnlock()
+	if len(staleCanons) == 0 {
+		return 0, nil
+	}
+	if s.db != nil {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return 0, err
+		}
+		stmt, err := tx.Prepare(`DELETE FROM emby_items WHERE code = ?`)
+		if err != nil {
+			_ = tx.Rollback()
+			return 0, err
+		}
+		for _, c := range staleCodes {
+			if _, err := stmt.Exec(c); err != nil {
+				_ = stmt.Close()
+				_ = tx.Rollback()
+				return 0, err
+			}
+		}
+		_ = stmt.Close()
+		if err := tx.Commit(); err != nil {
+			_ = tx.Rollback()
+			return 0, err
+		}
+	}
+	s.mu.Lock()
+	for _, canon := range staleCanons {
+		delete(s.byCanon, canon)
+	}
+	s.mu.Unlock()
+	return len(staleCanons), nil
+}
+
 func (s *Store) Delete(rawCode string) error {
 	norm := media.NormalizeCode(rawCode)
 	canon := media.CanonicalCodeKey(norm)
@@ -373,12 +472,13 @@ func (s *Store) Delete(rawCode string) error {
 	prev, ok := s.byCanon[canon]
 	s.mu.RUnlock()
 	if s.db != nil {
-		delCode := norm
-		if ok && prev.Code != "" {
-			delCode = prev.Code
-		}
-		if _, err := s.db.Exec(`DELETE FROM emby_items WHERE code = ?`, delCode); err != nil {
+		if _, err := s.db.Exec(`DELETE FROM emby_items WHERE code = ?`, norm); err != nil {
 			return err
+		}
+		if ok && prev.Code != "" && prev.Code != norm {
+			if _, err := s.db.Exec(`DELETE FROM emby_items WHERE code = ?`, prev.Code); err != nil {
+				return err
+			}
 		}
 	}
 	s.mu.Lock()

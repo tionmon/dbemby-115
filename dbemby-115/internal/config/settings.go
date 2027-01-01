@@ -189,10 +189,16 @@ func SanitizeRuntimeSettings(in, fallback RuntimeSettings) RuntimeSettings {
 	}
 	out.TrailerProxyURL = strings.TrimSpace(out.TrailerProxyURL)
 	if out.TrailerProxyURL != "" {
-		low := strings.ToLower(out.TrailerProxyURL)
-		if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") &&
-			!strings.HasPrefix(low, "socks5://") && !strings.HasPrefix(low, "socks5h://") {
+		if pu, pErr := url.Parse(out.TrailerProxyURL); pErr != nil || pu.Hostname() == "" {
 			out.TrailerProxyURL = ""
+		} else {
+			switch strings.ToLower(pu.Scheme) {
+			case "http", "https":
+			case "socks5", "socks5h":
+				out.TrailerProxyToken = ""
+			default:
+				out.TrailerProxyURL = ""
+			}
 		}
 	}
 	out.TrailerProxyToken = strings.TrimSpace(out.TrailerProxyToken)
@@ -329,6 +335,9 @@ func (m *SettingsManager) Update(patch RuntimeSettingsPatch) (RuntimeSettings, e
 		newURL := strings.TrimSpace(*patch.TrailerProxyURL)
 		// Prevent secret exfiltration: changing proxy host without supplying a new token clears the old token.
 		if urlHostOf(newURL) != urlHostOf(prev.TrailerProxyURL) && (patch.TrailerProxyToken == nil || strings.TrimSpace(*patch.TrailerProxyToken) == "") {
+			next.TrailerProxyToken = ""
+		}
+		if low := strings.ToLower(newURL); strings.HasPrefix(low, "socks5://") || strings.HasPrefix(low, "socks5h://") {
 			next.TrailerProxyToken = ""
 		}
 		next.TrailerProxyURL = newURL

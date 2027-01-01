@@ -174,12 +174,18 @@ func (s *Server) handleTrailerTest(w http.ResponseWriter, r *http.Request) {
 			newURL := strings.TrimSpace(*body.ProxyURL)
 			if newURL != "" {
 				nu, err := url.Parse(newURL)
-				if err != nil || (nu.Scheme != "http" && nu.Scheme != "https") || nu.Hostname() == "" {
-					writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "代理地址必须为有效的 http:// 或 https:// URL"})
+				sch := ""
+				if nu != nil {
+					sch = strings.ToLower(strings.TrimSpace(nu.Scheme))
+				}
+				if err != nil || (sch != "http" && sch != "https" && sch != "socks5" && sch != "socks5h") || nu.Hostname() == "" {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "代理地址必须为有效的 http://、https://、socks5:// 或 socks5h:// URL"})
 					return
 				}
-				// Prevent secret exfiltration: changing proxy host without supplying a new token drops the saved token.
-				if strings.ToLower(strings.TrimSpace(nu.Host)) != savedHost && (body.ProxyToken == nil || strings.TrimSpace(*body.ProxyToken) == "") {
+				if sch == "socks5" || sch == "socks5h" {
+					cur.ProxyToken = ""
+				} else if strings.ToLower(strings.TrimSpace(nu.Host)) != savedHost && (body.ProxyToken == nil || strings.TrimSpace(*body.ProxyToken) == "") {
+					// Prevent secret exfiltration: changing proxy host without supplying a new token drops the saved token.
 					cur.ProxyToken = ""
 				}
 			}

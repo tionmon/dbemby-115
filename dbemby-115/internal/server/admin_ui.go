@@ -1030,6 +1030,31 @@ const adminHTML = `<!doctype html>
       white-space: nowrap;
     }
 
+    .del-opt-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .del-opt-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      cursor: pointer;
+      font-size: 13px;
+      color: var(--fg-strong);
+    }
+    .del-opt-item.is-danger {
+      border-color: var(--danger-border);
+      background: var(--danger-bg);
+    }
+    .del-opt-item input { margin-top: 2px; }
+    .del-opt-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+    .del-opt-item.is-danger .del-opt-sub { color: var(--danger-fg); }
+
     /* Frameless Cinema Trailer Modal inside /admin */
     .trailer-modal-backdrop {
       position: fixed;
@@ -3374,6 +3399,42 @@ const adminHTML = `<!doctype html>
       </div>
     </div>
   </div>
+  <div id="deleteWorkModal" class="mini-modal-backdrop" hidden>
+    <div class="mini-modal-card" role="dialog" aria-modal="true" aria-label="删除作品确认">
+      <div class="mini-modal-head">
+        <h3 id="delWorkTitle">删除作品</h3>
+        <button id="delWorkClose" type="button" class="btn btn-sm">取消</button>
+      </div>
+      <div id="delWorkDesc" class="sub mono"></div>
+      <div class="del-opt-list">
+        <label class="del-opt-item">
+          <input id="delOptLocal" type="checkbox" checked />
+          <div>
+            <div>移出本地媒体索引与 302 缓存</div>
+            <div class="del-opt-sub">仅清理数据库索引，不动 115 网盘文件（全库同步可重新扫回）</div>
+          </div>
+        </label>
+        <label class="del-opt-item">
+          <input id="delOptEmby" type="checkbox" checked />
+          <div>
+            <div>同步移除 Emby STRM 并通知 Emby 移出媒体库</div>
+            <div class="del-opt-sub">删除宿主机 STRM 目录、本地 Emby 记录并通知 Emby 自动刷新移除</div>
+          </div>
+        </label>
+        <label id="delOpt115Wrap" class="del-opt-item">
+          <input id="delOpt115" type="checkbox" />
+          <div>
+            <div>同时删除 115 网盘文件（移入 115 回收站）</div>
+            <div class="del-opt-sub">仅允许删除归档根目录下的文件，并自动清理空番号目录；可在 115 回收站找回</div>
+          </div>
+        </label>
+      </div>
+      <div class="row" style="justify-content:flex-end">
+        <button id="delWorkCancelBtn" type="button" class="btn">取消</button>
+        <button id="delWorkConfirmBtn" type="button" class="btn btn-danger">确认删除</button>
+      </div>
+    </div>
+  </div>
   <div id="toast" class="toast"></div>
 
   <script>
@@ -3812,14 +3873,17 @@ const adminHTML = `<!doctype html>
           const del = document.createElement("button");
           del.type = "button";
           del.className = "btn btn-sm btn-danger";
-          del.textContent = "移出";
-          del.onclick = async () => {
-            try {
-              await api("/api/item/" + encodeURIComponent(it.pickCode), { method: "DELETE" });
-              toast("已移出索引 " + it.code);
-              loadItems(); loadHealth();
-            } catch (e) { toast("移出失败：" + e.message); }
-          };
+          del.textContent = "删除";
+          del.onclick = () => openDeleteWorkModal({
+            code: it.code,
+            pickCode: it.pickCode,
+            desc: it.code + " · " + it.fileName + "（" + fmtSize(it.fileSize) + "）" + (it.webdavPath ? ("\n路径：" + it.webdavPath) : ""),
+            defaultLocal: true,
+            defaultEmby: true,
+            default115: false,
+            has115: true,
+            onDone: () => { loadItems(); loadHealth(); if (currentSection === "emby") loadEmbyItems(); },
+          });
           if (eff === "copy") {
             actions.append(copy, del);
           } else {
@@ -5086,7 +5150,22 @@ const adminHTML = `<!doctype html>
         } catch (e) { toast("刷新失败：" + e.message); }
         finally { refBtn.disabled = false; }
       };
-      tr.append(bindBtn, refBtn);
+      const delCardBtn = document.createElement("button");
+      delCardBtn.type = "button";
+      delCardBtn.className = "gal-ref-btn";
+      delCardBtn.title = "删除作品（可选同步删 Emby 与 115 网盘文件）";
+      delCardBtn.textContent = "🗑";
+      delCardBtn.onclick = () => openDeleteWorkModal({
+        code: card.code,
+        pickCode: "",
+        desc: card.code + "（共 " + (card.partCount || 1) + " 个视频 · " + fmtSize(card.totalSize) + (card.isVr ? " · VR" : "") + "）",
+        defaultLocal: true,
+        defaultEmby: true,
+        default115: false,
+        has115: true,
+        onDone: () => { loadGallery(); loadHealth(); },
+      });
+      tr.append(bindBtn, refBtn, delCardBtn);
 
       const bar = document.createElement("div");
       bar.className = "gal-cover-bar";
@@ -7792,16 +7871,16 @@ const adminHTML = `<!doctype html>
           delBtn.type = "button";
           delBtn.className = "btn btn-sm btn-danger";
           delBtn.textContent = "移除";
-          delBtn.onclick = async () => {
-            if (delBtn.disabled) return;
-            if (!confirm("确认从 Emby 移除 " + it.code + "？\n将同步删除本地 STRM 目录并通知 Emby 移出媒体库（不会删除 115 网盘原文件）。")) return;
-            delBtn.disabled = true;
-            try {
-              const dr = await api("/api/emby/items/" + encodeURIComponent(it.code) + "?deleteFiles=1", { method: "DELETE" });
-              toast("已移除 " + it.code + (dr.notifiedEmby ? "（已删 STRM 并通知 Emby 同步移除）" : ""));
-              loadEmbyItems();
-            } catch (e) { toast("移除失败：" + e.message); delBtn.disabled = false; }
-          };
+          delBtn.onclick = () => openDeleteWorkModal({
+            code: it.code,
+            pickCode: "",
+            desc: it.code + " · " + (it.title || it.strmDir || ""),
+            defaultLocal: false,
+            defaultEmby: true,
+            default115: false,
+            has115: true,
+            onDone: () => { loadEmbyItems(); loadHealth(); },
+          });
           actRow.append(reBtn, delBtn);
           tdAct.append(actRow);
           tr.append(tdCode, tdSt, tdTitle, tdFiles, tdMs, tdAct);
@@ -7825,6 +7904,74 @@ const adminHTML = `<!doctype html>
         scheduleEmbyItemsRefresh(2500);
       } catch (e) { toast("触发失败：" + e.message); }
       finally { btn.disabled = false; }
+    };
+
+    // ---- Unified Delete Work Modal (Local Index + Emby STRM + 115 Recycle Bin) ----
+    let delModalState = null;
+    function syncDeleteModalUI() {
+      const del115 = $("delOpt115").checked;
+      $("delOpt115Wrap").classList.toggle("is-danger", del115);
+      if (del115) {
+        $("delOptLocal").checked = true;
+      }
+      const btn = $("delWorkConfirmBtn");
+      btn.textContent = del115 ? "确认删除（含 115 网盘）" : "确认删除";
+    }
+    function closeDeleteWorkModal() {
+      $("deleteWorkModal").hidden = true;
+      delModalState = null;
+    }
+    function openDeleteWorkModal(opts) {
+      delModalState = opts || {};
+      $("delWorkTitle").textContent = "删除 " + (opts.code || opts.pickCode || "作品");
+      $("delWorkDesc").textContent = opts.desc || "";
+      $("delOptLocal").checked = opts.defaultLocal !== false;
+      $("delOptEmby").checked = opts.defaultEmby !== false;
+      $("delOpt115").checked = Boolean(opts.default115);
+      $("delOpt115Wrap").hidden = opts.has115 === false;
+      syncDeleteModalUI();
+      $("deleteWorkModal").hidden = false;
+    }
+    $("delOpt115").onchange = syncDeleteModalUI;
+    $("delWorkClose").onclick = closeDeleteWorkModal;
+    $("delWorkCancelBtn").onclick = closeDeleteWorkModal;
+    $("deleteWorkModal").addEventListener("click", (e) => {
+      if (e.target === $("deleteWorkModal")) closeDeleteWorkModal();
+    });
+    $("delWorkConfirmBtn").onclick = async () => {
+      if (!delModalState) return;
+      const btn = $("delWorkConfirmBtn");
+      if (btn.disabled) return;
+      const deleteLocal = $("delOptLocal").checked;
+      const deleteEmby = $("delOptEmby").checked;
+      const delete115 = $("delOpt115").checked;
+      if (!deleteLocal && !deleteEmby && !delete115) {
+        toast("请至少勾选一项要删除的内容");
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = delete115 ? "正在删除 115 与本地…" : "正在删除…";
+      const curState = delModalState;
+      try {
+        const res = await api("/api/work/delete", {
+          method: "POST",
+          body: JSON.stringify({
+            code: curState.code || "",
+            pickCode: curState.pickCode || "",
+            deleteLocal,
+            deleteEmby,
+            delete115,
+          }),
+        });
+        closeDeleteWorkModal();
+        toast((curState.code || curState.pickCode || "") + "：" + (res.message || "已删除"));
+        if (typeof curState.onDone === "function") curState.onDone(res);
+      } catch (e) {
+        toast("删除失败：" + (e.message || e));
+      } finally {
+        btn.disabled = false;
+        syncDeleteModalUI();
+      }
     };
 
     window.addEventListener("beforeunload", () => {

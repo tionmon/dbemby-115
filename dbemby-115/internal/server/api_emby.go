@@ -44,7 +44,7 @@ func (s *Server) wireEmbyPushHook() {
 		}
 		ctx, cancel := context.WithTimeout(s.shutdownCtx, 60*time.Second)
 		defer cancel()
-		s.emby.FinalizeAfterPush(ctx, job.ID, job.Code, items, "", s.queue.UpdateJobEmby)
+		s.emby.FinalizeAfterPush(ctx, job.ID, job.Code, items, job.PlayBaseURL, s.queue.UpdateJobEmby)
 	})
 }
 
@@ -434,13 +434,15 @@ func (s *Server) handleEmbyIngest(w http.ResponseWriter, r *http.Request) {
 		minSizeMB = *body.MinSizeMB
 	}
 
-	job, deduped, err := s.queue.EnqueueEmby(code, body.Magnet, root, minSizeMB, body.AutoPlay)
+	job, deduped, needsPreStage, err := s.queue.EnqueueEmby(code, body.Magnet, root, minSizeMB, body.AutoPlay, base)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	// Launch Thread A immediately in parallel with 115 push queue!
-	s.emby.StartPreStageAsync(job.ID, code, body.Hints, body.ForceRescrape, s.queue.UpdateJobEmby)
+	// Launch Thread A immediately in parallel with 115 push queue (skip if duplicate job already running Emby sync)!
+	if needsPreStage || body.ForceRescrape {
+		s.emby.StartPreStageAsync(job.ID, code, body.Hints, body.ForceRescrape, s.queue.UpdateJobEmby)
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,

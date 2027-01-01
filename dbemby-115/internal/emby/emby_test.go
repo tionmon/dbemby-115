@@ -652,4 +652,27 @@ func TestNormalizePosterForEmbyAndStoreStrmFilesPreservation(t *testing.T) {
 	if !ok || len(got.StrmFiles) != 1 || got.StrmFiles[0] != "JUR-941.strm" || got.MediaInfo != "1080p H264/AAC · 1:58:35" {
 		t.Fatalf("expected StrmFiles preserved across nil-slice upsert & reload, got ok=%v rec=%+v", ok, got)
 	}
+
+	// 5. UpdateMediaInfoIfExists must NOT resurrect a deleted item!
+	if err := st2.Delete("JUR-941"); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := st2.UpdateMediaInfoIfExists("JUR-941", "162", "4K HEVC/AAC")
+	if err != nil || updated {
+		t.Fatalf("expected UpdateMediaInfoIfExists=false after delete, got updated=%v err=%v", updated, err)
+	}
+	if _, still := st2.Get("JUR-941"); still {
+		t.Fatal("deleted Emby record must never be resurrected by late MediaInfo probe")
+	}
+
+	// 6. WriteSTRMFiles must not collide when PartIndex=0 and PartIndex=1 coexist
+	colDir := filepath.Join(t.TempDir(), "strm")
+	_, names, err := WriteSTRMFiles(colDir, "JUVR-234", []media.Item{
+		{PickCode: "pc0", Code: "JUVR-234", FileName: "JUVR-234.mp4", PartIndex: 0},
+		{PickCode: "pc1", Code: "JUVR-234", FileName: "JUVR-234-CD1.mp4", PartIndex: 1},
+		{PickCode: "pc2", Code: "JUVR-234", FileName: "JUVR-234-CD2.mp4", PartIndex: 2},
+	}, "http://127.0.0.1:11513")
+	if err != nil || len(names) != 3 || names[0] == names[1] || names[1] == names[2] {
+		t.Fatalf("expected 3 unique .strm names without collision, got names=%v err=%v", names, err)
+	}
 }

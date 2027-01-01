@@ -58,6 +58,7 @@ type Job struct {
 	EmbyStatus    string             `json:"embyStatus,omitempty"` // scraping | scraped | writing_strm | scanning | ready | error
 	EmbyItemID    string             `json:"embyItemId,omitempty"`
 	EmbyURL       string             `json:"embyUrl,omitempty"`
+	PlayBaseURL   string             `json:"playBaseUrl,omitempty"`
 
 	preResolved *drive.OfflineTask `json:"-"`
 }
@@ -506,22 +507,24 @@ func (q *Queue) SetOnPlayReady(fn func(job *Job, items []media.Item)) {
 
 // Enqueue adds a new push job (deduplicating active codes and enforcing single-active autoPlay).
 func (q *Queue) Enqueue(rawCode, magnet, root string, minSizeMB int64, autoPlay bool) (*Job, bool, error) {
-	return q.enqueueInternal(rawCode, magnet, root, minSizeMB, autoPlay, false)
+	job, deduped, _, err := q.enqueueInternal(rawCode, magnet, root, minSizeMB, autoPlay, false, "")
+	return job, deduped, err
 }
 
 // EnqueueEmby adds a push job with parallel Emby STRM sync enabled (upgrading an existing active job if present).
-func (q *Queue) EnqueueEmby(rawCode, magnet, root string, minSizeMB int64, autoPlay bool) (*Job, bool, error) {
-	return q.enqueueInternal(rawCode, magnet, root, minSizeMB, autoPlay, true)
+// needsPreStage is true when a new job was created or an existing non-Emby job was freshly upgraded to EmbySync.
+func (q *Queue) EnqueueEmby(rawCode, magnet, root string, minSizeMB int64, autoPlay bool, playBaseURL string) (*Job, bool, bool, error) {
+	return q.enqueueInternal(rawCode, magnet, root, minSizeMB, autoPlay, true, playBaseURL)
 }
 
-func (q *Queue) enqueueInternal(rawCode, magnet, root string, minSizeMB int64, autoPlay bool, embySync bool) (*Job, bool, error) {
+func (q *Queue) enqueueInternal(rawCode, magnet, root string, minSizeMB int64, autoPlay bool, embySync bool, playBaseURL string) (*Job, bool, bool, error) {
 	code := media.NormalizeCode(rawCode)
 	if code == "" {
-		return nil, false, fmt.Errorf("无效番号: %q", rawCode)
+		return nil, false, false, fmt.Errorf("无效番号: %q", rawCode)
 	}
 	magnet = strings.TrimSpace(magnet)
 	if magnet == "" {
-		return nil, false, fmt.Errorf("磁力或下载链接不能为空")
+		return nil, false, false, fmt.Errorf("磁力或下载链接不能为空")
 	}
 	q.mu.Lock()
 	if strings.TrimSpace(root) == "" {
@@ -535,8 +538,13 @@ func (q *Queue) enqueueInternal(rawCode, magnet, root string, minSizeMB int64, a
 	for _, existing := range q.jobs {
 		if (existing.Status == "queued" || existing.Status == "running" || existing.Status == "suspended") && media.CanonicalCodeKey(existing.Code) == canon {
 			changed := false
+			newlyUpgraded := false
 			if embySync && !existing.EmbySync {
 				existing.EmbySync = true
+				newlyUpgraded = true
+				if strings.TrimSpace(playBaseURL) != "" && existing.PlayBaseURL == "" {
+					existing.PlayBaseURL = strings.TrimRight(strings.TrimSpace(playBaseURL), "/")
+				}
 				if existing.EmbyStatus == "" {
 					existing.EmbyStatus = "scraping"
 				}
@@ -552,7 +560,7 @@ func (q *Queue) enqueueInternal(rawCode, magnet, root string, minSizeMB int64, a
 				q.persistJobOrdered(snap, rev)
 				q.broadcast(Event{Type: "job_update", Job: snap})
 			}
-			return snap, true, nil
+			return snap, true, newlyUpgraded, nil
 		}
 	}
 	// Single-active-autoPlay guard
@@ -581,6 +589,7 @@ func (q *Queue) enqueueInternal(rawCode, magnet, root string, minSizeMB int64, a
 		AutoPlay:     effAuto,
 		EmbySync:     embySync,
 		EmbyStatus:   embyStatus,
+		PlayBaseURL:  strings.TrimRight(strings.TrimSpace(playBaseURL), "/"),
 		Status:       "queued",
 		Progress:     8,
 		Logs:         []string{initLine},
@@ -596,7 +605,7 @@ func (q *Queue) enqueueInternal(rawCode, magnet, root string, minSizeMB int64, a
 	q.persistJobOrdered(snap, rev)
 	q.broadcast(Event{Type: "job_update", Job: snap})
 	q.signalWakeup()
-	return snap, false, nil
+	return snap, false, true, nil
 }
 
 // CreateEmbyOnlyJob tracks a fast Emby STRM + MTT scrape task for works already indexed in 115

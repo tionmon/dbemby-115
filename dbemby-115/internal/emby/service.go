@@ -877,13 +877,9 @@ func (s *Service) probeMediaInfoAsync(jobID, code, itemID, serverID, embyURL str
 		if label == "" {
 			return
 		}
-		_ = s.store.Upsert(ItemRecord{
-			Code:       code,
-			EmbyItemID: itemID,
-			ServerID:   serverID,
-			MediaInfo:  label,
-			Status:     "ready",
-		})
+		if ok, _ := s.store.UpdateMediaInfoIfExists(code, itemID, label); !ok {
+			return
+		}
 		msg := fmt.Sprintf("Emby 媒体信息已预提取：%s（%dms，起播秒开）", label, sum.ElapsedMs)
 		log.Printf("EMBY MEDIAINFO %s | %s", code, msg)
 		if updateFn != nil {
@@ -1080,11 +1076,15 @@ func (s *Service) SyncFromEmby(ctx context.Context) (*SyncResult, error) {
 		return nil, err
 	}
 	batch := make([]ItemRecord, 0, len(movies))
+	presentCanons := make(map[string]struct{}, len(movies))
 	for i := range movies {
 		m := &movies[i]
 		code := extractMovieCode(m)
 		if code == "" {
 			continue
+		}
+		if canon := media.CanonicalCodeKey(code); canon != "" {
+			presentCanons[canon] = struct{}{}
 		}
 		srvID := m.ServerID
 		if srvID == "" {
@@ -1125,6 +1125,10 @@ func (s *Service) SyncFromEmby(ctx context.Context) (*SyncResult, error) {
 			return nil, err
 		}
 	}
+	// When we fetched the complete library snapshot (< 5000 limit), prune stale "ready" rows deleted on Emby.
+	if len(movies) < 5000 {
+		_, _ = s.store.PruneMissingReady(presentCanons)
+	}
 	return &SyncResult{
 		Scanned:   len(movies),
 		Matched:   len(batch),
@@ -1160,13 +1164,21 @@ func (s *Service) DeleteItem(ctx context.Context, rawCode string, deleteFiles bo
 	if err := s.store.Delete(code); err != nil {
 		return removedFiles, false, err
 	}
-	if deleteFiles && cfg.IsReady() && embyDir != "" {
-		notifyCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		defer cancel()
-		if nErr := s.client.NotifyPathDeleted(notifyCtx, cfg.ServerURL, cfg.APIKey, embyDir); nErr == nil {
-			notifiedEmby = true
-		} else {
-			log.Printf("EMBY DELETE-NOTIFY %s | WARN: %v", code, nErr)
+	if deleteFiles && removedFiles && cfg.IsReady() && embyDir != "" {
+		cleanBase := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(cfg.StrmEmbyPath), `\`, "/"), "/")
+		cleanDir := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(embyDir), `\`, "/"), "/")
+		// Strictly guard against ever notifying deletion on library root (/strm) or outside StrmEmbyPath!
+		if cleanBase != "" && strings.HasPrefix(strings.ToLower(cleanDir), strings.ToLower(cleanBase)+"/") {
+			rel := strings.TrimPrefix(cleanDir[len(cleanBase):], "/")
+			if strings.Count(rel, "/") >= 1 {
+				notifyCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				defer cancel()
+				if nErr := s.client.NotifyPathDeleted(notifyCtx, cfg.ServerURL, cfg.APIKey, cleanDir); nErr == nil {
+					notifiedEmby = true
+				} else {
+					log.Printf("EMBY DELETE-NOTIFY %s | WARN: %v", code, nErr)
+				}
+			}
 		}
 	}
 	return removedFiles, notifiedEmby, nil
