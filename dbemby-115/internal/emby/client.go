@@ -964,49 +964,6 @@ func (c *Client) configureWebhook(ctx context.Context, serverURL, apiKey, userID
 	return err
 }
 
-// UpdateExistingWebhookToken refreshes api_key=... on any already-configured dbemby-115 MTT Webhook in Emby.
-// It never creates a new Webhook if none is currently configured.
-func (c *Client) UpdateExistingWebhookToken(ctx context.Context, serverURL, apiKey, newToken string) (bool, error) {
-	userID, err := c.GetAdminUserID(ctx, serverURL, apiKey)
-	if err != nil || userID == "" {
-		return false, err
-	}
-	var existing []map[string]any
-	if _, _, err := c.doJSON(ctx, http.MethodGet, embyEndpoint(serverURL, "/Notifications/Services/Configured?UserId="+url.QueryEscape(userID)), apiKey, nil, &existing); err != nil {
-		return false, err
-	}
-	updatedAny := false
-	for _, entry := range existing {
-		name, _ := entry["FriendlyName"].(string)
-		opts, _ := entry["Options"].(map[string]any)
-		if opts == nil {
-			continue
-		}
-		oldURL, _ := opts["Url"].(string)
-		if !strings.EqualFold(name, "dbemby-115 MTT") && !strings.Contains(oldURL, "/api/v1/webhooks/mediaserver") {
-			continue
-		}
-		parsed, err := url.Parse(strings.TrimSpace(oldURL))
-		if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-			continue
-		}
-		q := parsed.Query()
-		if strings.TrimSpace(newToken) != "" {
-			q.Set("api_key", strings.TrimSpace(newToken))
-		} else {
-			q.Del("api_key")
-		}
-		parsed.RawQuery = q.Encode()
-		opts["Url"] = parsed.String()
-		entry["Options"] = opts
-		if _, _, err := c.doJSON(ctx, http.MethodPost, embyEndpoint(serverURL, "/Notifications/Services/Configured"), apiKey, entry, nil); err != nil {
-			return updatedAny, err
-		}
-		updatedAny = true
-	}
-	return updatedAny, nil
-}
-
 func (c *Client) ensureMovieLibrary(ctx context.Context, serverURL, apiKey, libName, embyPath string, hasMetaTube bool) (string, string, error) {
 	libs, err := c.ListLibraries(ctx, serverURL, apiKey)
 	if err != nil {

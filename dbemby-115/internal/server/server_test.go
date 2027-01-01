@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -486,7 +485,10 @@ func TestServer_Play302CacheAndMCPCompat(t *testing.T) {
 	_, _ = adminBuf.ReadFrom(rAdmin.Body)
 	rAdmin.Body.Close()
 	adminHTML := adminBuf.String()
-	for _, needle := range []string{"sec-overview", "sec-gallery", "sec-playlog", "sec-queue", "sec-library", "sec-trailers", "sec-settings", "tokenCard", "newServerTokenInput", "applyServerTokenBtn", "genServerTokenBtn", "headerTokenWarnBtn", "cfgAdminVrPlayer", "cfgMultiWindow", "cfgMagnetAutoSearch", "cfgTranslateMode", "cfgTranslateProvider", "cfgOpenAIBase", "testTransBtn", "pageSizeSelect", "actorAddInput", "favActorsList", "blkActorsList", "galGrid", "trailerModal", "galNsfwBtn", "galYearFacets", "galGroupFacets", "dmmBindModal", "plClearAllBtn", "plCronExpr"} {
+	if strings.Contains(adminHTML, `class="token-bar"`) {
+		t.Fatalf("/admin HTML should no longer contain top header token-bar")
+	}
+	for _, needle := range []string{"sec-overview", "sec-gallery", "sec-playlog", "sec-queue", "sec-library", "sec-trailers", "sec-settings", "tokenCard", "tokenInput", "saveTokenBtn", "headerTokenWarnBtn", "cfgAdminVrPlayer", "cfgMultiWindow", "cfgMagnetAutoSearch", "cfgTranslateMode", "cfgTranslateProvider", "cfgOpenAIBase", "testTransBtn", "pageSizeSelect", "actorAddInput", "favActorsList", "blkActorsList", "galGrid", "trailerModal", "galNsfwBtn", "galYearFacets", "galGroupFacets", "dmmBindModal", "plClearAllBtn", "plCronExpr"} {
 		if !strings.Contains(adminHTML, needle) {
 			t.Fatalf("/admin HTML missing expected section/control %q", needle)
 		}
@@ -934,163 +936,4 @@ func TestServer_Play302CacheAndMCPCompat(t *testing.T) {
 func jsonNumber(v uint64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
-}
-
-func TestAPITokenHotReloadAndRestartPersistence(t *testing.T) {
-	dbPath := t.TempDir() + "/token_test.db"
-	store, err := media.OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	fc := &mockDrive{}
-	resolver := media.NewResolver(store, fc)
-	cfg := config.Config{
-		DBPath:   dbPath,
-		APIToken: "initial-env-token-001",
-		Root:     "nsfw/dbemby",
-	}
-	srv := server.New(cfg, fc, store, resolver, nil)
-	ts := httptest.NewServer(srv.Handler())
-
-	doReq := func(method, path, tok, body string) *http.Response {
-		t.Helper()
-		var rBody io.Reader
-		if body != "" {
-			rBody = strings.NewReader(body)
-		}
-		req, err := http.NewRequest(method, ts.URL+path, rBody)
-		if err != nil {
-			t.Fatalf("new req: %v", err)
-		}
-		if tok != "" {
-			req.Header.Set("Authorization", "Bearer "+tok)
-		}
-		if body != "" {
-			req.Header.Set("Content-Type", "application/json")
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("%s %s failed: %v", method, path, err)
-		}
-		return resp
-	}
-
-	// 1. Unauthenticated /api/auth/token returns 401; authenticated returns source=env
-	r := doReq("GET", "/api/auth/token", "", "")
-	if r.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without token, got %d", r.StatusCode)
-	}
-	r.Body.Close()
-
-	r = doReq("GET", "/api/auth/token", "initial-env-token-001", "")
-	if r.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 with env token, got %d", r.StatusCode)
-	}
-	var info struct {
-		OK         bool   `json:"ok"`
-		Configured bool   `json:"configured"`
-		Source     string `json:"source"`
-		Length     int    `json:"length"`
-	}
-	_ = json.NewDecoder(r.Body).Decode(&info)
-	r.Body.Close()
-	if !info.OK || !info.Configured || info.Source != "env" || info.Length != len("initial-env-token-001") {
-		t.Fatalf("unexpected token info: %+v", info)
-	}
-
-	// 2. Reject invalid tokens (too short, spaces, non-ASCII)
-	for _, bad := range []string{"123", "has space", "中文token"} {
-		rb := doReq("PUT", "/api/auth/token", "initial-env-token-001", `{"token":"`+bad+`"}`)
-		if rb.StatusCode != http.StatusBadRequest {
-			t.Fatalf("expected 400 for invalid token %q, got %d", bad, rb.StatusCode)
-		}
-		rb.Body.Close()
-	}
-
-	// 3. Hot-reload to a custom token (no restart!)
-	r = doReq("PUT", "/api/auth/token", "initial-env-token-001", `{"token":"custom-hot-token-999","syncEmbyWebhook":false}`)
-	if r.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on PUT /api/auth/token, got %d", r.StatusCode)
-	}
-	var rot struct {
-		OK     bool   `json:"ok"`
-		Token  string `json:"token"`
-		Source string `json:"source"`
-	}
-	_ = json.NewDecoder(r.Body).Decode(&rot)
-	r.Body.Close()
-	if !rot.OK || rot.Token != "custom-hot-token-999" || rot.Source != "custom" {
-		t.Fatalf("unexpected rotate response: %+v", rot)
-	}
-
-	// 4. Old token is IMMEDIATELY rejected on main API, MTT admin API, and MTT webhook!
-	for _, tc := range []struct {
-		method, path, tok, body string
-	}{
-		{"GET", "/api/auth/status", "initial-env-token-001", ""},
-		{"GET", "/api/mtt/health", "initial-env-token-001", ""},
-		{"POST", "/mtt/api/v1/webhooks/mediaserver?api_key=initial-env-token-001", "", `{"Event":"system.test"}`},
-	} {
-		ro := doReq(tc.method, tc.path, tc.tok, tc.body)
-		if ro.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("expected 401 with old token on %s %s, got %d", tc.method, tc.path, ro.StatusCode)
-		}
-		ro.Body.Close()
-	}
-
-	// 5. New token IMMEDIATELY succeeds on main API, MTT admin API, and MTT webhook!
-	for _, tc := range []struct {
-		method, path, tok, body string
-	}{
-		{"GET", "/api/auth/status", "custom-hot-token-999", ""},
-		{"GET", "/api/mtt/health", "custom-hot-token-999", ""},
-		{"POST", "/mtt/api/v1/webhooks/mediaserver?api_key=custom-hot-token-999", "", `{"Event":"system.test"}`},
-	} {
-		rn := doReq(tc.method, tc.path, tc.tok, tc.body)
-		if rn.StatusCode != http.StatusOK {
-			t.Fatalf("expected 200 with new token on %s %s, got %d", tc.method, tc.path, rn.StatusCode)
-		}
-		rn.Body.Close()
-	}
-
-	// 6. Server-side random generation works too
-	r = doReq("PUT", "/api/auth/token", "custom-hot-token-999", `{"generate":true,"syncEmbyWebhook":false}`)
-	if r.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on generate token, got %d", r.StatusCode)
-	}
-	var genOut struct {
-		OK    bool   `json:"ok"`
-		Token string `json:"token"`
-	}
-	_ = json.NewDecoder(r.Body).Decode(&genOut)
-	r.Body.Close()
-	if !genOut.OK || !strings.HasPrefix(genOut.Token, "db115_") || len(genOut.Token) != 54 {
-		t.Fatalf("unexpected generated token: %+v", genOut)
-	}
-	finalCustomTok := genOut.Token
-
-	ts.Close()
-	srv.Close()
-	_ = store.Close()
-
-	// 7. Restart with the SAME DBEMBY_API_TOKEN env -> custom token MUST persist!
-	store2, err := media.OpenStore(dbPath)
-	if err != nil {
-		t.Fatalf("reopen store: %v", err)
-	}
-	srv2 := server.New(cfg, fc, store2, media.NewResolver(store2, fc), nil)
-	if srv2.APIToken() != finalCustomTok || srv2.APITokenSource() != "custom" {
-		t.Fatalf("expected custom token %q persisted across restart, got %q (src=%s)", finalCustomTok, srv2.APIToken(), srv2.APITokenSource())
-	}
-	srv2.Close()
-
-	// 8. Restart with a CHANGED DBEMBY_API_TOKEN env (emergency operator recovery) -> new env overrides!
-	cfg3 := cfg
-	cfg3.APIToken = "emergency-recovery-env-token"
-	srv3 := server.New(cfg3, fc, store2, media.NewResolver(store2, fc), nil)
-	if srv3.APIToken() != "emergency-recovery-env-token" || srv3.APITokenSource() != "env" {
-		t.Fatalf("expected changed env token to override on restart, got %q (src=%s)", srv3.APIToken(), srv3.APITokenSource())
-	}
-	srv3.Close()
-	_ = store2.Close()
 }

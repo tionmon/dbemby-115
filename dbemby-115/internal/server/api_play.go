@@ -87,7 +87,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"observedPlayerUas":   s.resolver.ObservedPlayerUAs(),
 		"allocMB":             allocMB,
 		"sysMB":               sysMB,
-		"authRequired":        s.APIToken() != "",
+		"authRequired":        s.apiToken != "",
 		"root":                cur.Root,
 		"minSizeMb":           cur.MinSizeMB,
 		"adminPlayerScheme":   cur.AdminPlayerScheme,

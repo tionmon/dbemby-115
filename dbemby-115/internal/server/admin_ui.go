@@ -327,36 +327,19 @@ const adminHTML = `<!doctype html>
       gap: 8px;
       flex: none;
     }
-    .token-stack {
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-    }
-    .token-stack .row-nowrap input {
-      width: auto;
-      flex: 1 1 220px;
-      min-width: 0;
-    }
-    .token-stack .row-nowrap .btn {
-      flex: none;
-    }
-    .token-divider {
-      height: 1px;
-      background: var(--border);
-      margin: 2px 0;
-    }
-    .token-rotate-result {
+    .token-row {
       display: flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      flex-wrap: wrap;
-      background: var(--success-bg);
-      border: 1px solid var(--success-border);
-      color: var(--success-fg);
-      border-radius: 8px;
-      padding: 10px 12px;
-      font-size: 12.5px;
+      gap: 8px;
+      flex-wrap: nowrap;
+    }
+    .token-row input {
+      flex: 1 1 220px;
+      width: auto;
+      min-width: 0;
+    }
+    .token-row .btn {
+      flex: none;
     }
 
     .content {
@@ -1843,7 +1826,7 @@ const adminHTML = `<!doctype html>
         <div class="header-inner">
           <h1 id="pageTitle" class="header-title">概览</h1>
           <div class="header-actions">
-            <button id="headerTokenWarnBtn" type="button" class="btn btn-sm btn-danger" hidden>对接 Token 未验证 · 前往设置</button>
+            <button id="headerTokenWarnBtn" type="button" class="btn btn-sm btn-danger" hidden>需填对接 Token · 前往设置</button>
           </div>
         </div>
       </header>
@@ -2211,47 +2194,19 @@ const adminHTML = `<!doctype html>
 
         <!-- SECTION 5: SETTINGS & ACCOUNT -->
         <section id="sec-settings" class="section">
-          <!-- API Connection Token Card (Client Auth + Server Hot-Reload) -->
           <div id="tokenCard" class="card">
             <div class="card-head">
               <div>
-                <h2>对接 Token（油猴 / MCP / MTT / Emby 通用）</h2>
-                <div id="tokenMetaSub" class="sub" style="margin-top:2px">填写当前服务端对接 Token 解锁管理台；认证通过后可自行修改服务端 Token 并免重启热生效。</div>
+                <h2>对接 Token</h2>
+                <div class="sub" style="margin-top:2px">由服务端配置（DBEMBY_API_TOKEN 或首次启动自动生成），控制台、JavDB 油猴脚本、MTT / Emby Webhook 与 MCP 共用这同一个 Token。</div>
               </div>
               <span id="tokenStatusPill" class="pill warn"><span class="dot"></span>检测中</span>
             </div>
-            <div class="token-stack">
-              <div class="field">
-                <label for="tokenInput">本浏览器连接 Token（仅存当前浏览器本地）</label>
-                <div class="row-nowrap">
-                  <input id="tokenInput" type="password" autocomplete="off" placeholder="输入服务端对接 Token" class="mono" />
-                  <button id="toggleTokenVisBtn" type="button" class="btn" title="显示或隐藏 Token">显隐</button>
-                  <button id="copyTokenBtn" type="button" class="btn" title="复制当前 Token">复制</button>
-                  <button id="saveTokenBtn" type="button" class="btn btn-primary">验证并保存</button>
-                </div>
-                <div id="tokenClientHint" class="sub">用于本控制台调用管理接口、推送队列与播放记录实时流。</div>
-              </div>
-              <div class="token-divider"></div>
-              <div class="field">
-                <label for="newServerTokenInput">修改服务端对接 Token（热重载，免重启）</label>
-                <div class="row-nowrap">
-                  <input id="newServerTokenInput" type="password" autocomplete="off" placeholder="输入 4~128 位英文/数字/符号，或随机生成" class="mono" />
-                  <button id="toggleNewTokenVisBtn" type="button" class="btn" title="显示或隐藏新 Token">显隐</button>
-                  <button id="genServerTokenBtn" type="button" class="btn" title="随机生成安全 Token">随机生成</button>
-                  <button id="applyServerTokenBtn" type="button" class="btn btn-primary">修改并热生效</button>
-                </div>
-                <div class="row" style="margin-top:4px;justify-content:space-between;gap:8px">
-                  <label id="syncEmbyWebhookWrap" class="check-chip" style="padding:3px 9px;font-size:12px" hidden>
-                    <input id="cfgSyncEmbyWebhook" type="checkbox" checked />
-                    <span>同步更新 Emby Webhook 回调密钥</span>
-                  </label>
-                  <span id="tokenRotateHint" class="sub">保存后 API / MTT 网关 / Emby 回调立即生效并持久化，重启不丢失；改完请同步更新油猴脚本 Token。</span>
-                </div>
-              </div>
-            </div>
-            <div id="tokenRotateResult" class="token-rotate-result" hidden>
-              <span id="tokenRotateResultText" class="mono"></span>
-              <button id="copyRotatedTokenBtn" type="button" class="btn btn-sm btn-primary">复制新 Token</button>
+            <div class="token-row">
+              <input id="tokenInput" type="password" autocomplete="off" placeholder="输入服务端 API Token" class="mono" />
+              <button id="toggleTokenVisBtn" type="button" class="btn" title="显示或隐藏 Token">显隐</button>
+              <button id="copyTokenBtn" type="button" class="btn" title="复制 Token">复制</button>
+              <button id="saveTokenBtn" type="button" class="btn btn-primary">保存 Token</button>
             </div>
           </div>
 
@@ -3547,7 +3502,7 @@ const adminHTML = `<!doctype html>
       if (name === "avscan") { if (avHotDirty) requestAvHotBarRender(); loadAvscanStats(); loadAvscanHistory(); loadAvscanSettings(); }
       if (name === "mttlite") { loadMttHealth(false); loadMttSettings(); loadMttLogs(); }
       if (name === "emby") { loadEmbySettings(); loadEmbyItems(); }
-      if (name === "settings" || name === "trailers") { loadSettings(); if (name === "settings") { loadTokenInfo(); loadActors(); } }
+      if (name === "settings" || name === "trailers") { loadSettings(); if (name === "settings") loadActors(); }
     }
 
     document.querySelectorAll(".nav-btn").forEach((btn) => {
@@ -3601,69 +3556,24 @@ const adminHTML = `<!doctype html>
       } catch (e) {}
     }
 
-    let tokenVerified = false;
-    let lastRotatedToken = "";
-
-    function updateHeaderTokenWarn(show) {
-      const btn = $("headerTokenWarnBtn");
-      if (!btn) return;
-      btn.hidden = !show;
-    }
-
-    function formatTokenSource(src) {
-      if (src === "custom") return "WebUI 自定义（重启保留）";
-      if (src === "env") return "环境变量 DBEMBY_API_TOKEN";
-      if (src === "auto") return "系统自动生成";
-      if (src === "open") return "免鉴权模式";
-      return src || "-";
-    }
-
-    async function loadTokenInfo() {
+    function updateTokenStatusUI(ok) {
+      const warnBtn = $("headerTokenWarnBtn");
+      if (warnBtn) warnBtn.hidden = ok || !authRequired;
       const pill = $("tokenStatusPill");
-      const metaSub = $("tokenMetaSub");
-      const embyWrap = $("syncEmbyWebhookWrap");
-      const applyBtn = $("applyServerTokenBtn");
-      if (!pill) return false;
-      try {
-        const res = await api("/api/auth/token");
-        tokenVerified = true;
-        updateHeaderTokenWarn(false);
-        if (embyWrap) embyWrap.hidden = !res.embyReady;
-        if (applyBtn) applyBtn.disabled = false;
-        const newInp = $("newServerTokenInput");
-        if (newInp) newInp.placeholder = "输入 4~128 位英文/数字/符号，或随机生成";
-        if (!res.configured) {
-          setPill(pill, "warn", "免鉴权模式");
-          if (metaSub) metaSub.textContent = "当前未启用 API Token 鉴权；可在右侧直接设置新 Token 并即时热生效。";
-        } else {
-          setPill(pill, "ok", "已认证 · " + (res.source === "custom" ? "自定义" : (res.source === "env" ? "环境变量" : "自动生成")));
-          if (metaSub) {
-            metaSub.textContent = "服务端生效中：" + (res.masked || "已配置") + "（" + (res.length || 0) + " 位 · 来源：" + formatTokenSource(res.source) + "）";
-          }
-        }
-        return true;
-      } catch (e) {
-        tokenVerified = false;
-        updateHeaderTokenWarn(authRequired);
-        if (embyWrap) embyWrap.hidden = true;
-        if (applyBtn) applyBtn.disabled = true;
-        const newInp = $("newServerTokenInput");
-        if (newInp) newInp.placeholder = "请先在左侧通过当前 Token 认证后再修改";
-        setPill(pill, "err", token ? "Token 无效" : "未填写 Token");
-        if (metaSub) {
-          metaSub.textContent = token
-            ? "当前浏览器填写的对接 Token 验证失败（401），请核对后重新保存。"
-            : "当前服务端已开启鉴权，请在左侧填写对接 Token 解锁管理台。";
-        }
-        return false;
+      if (!pill) return;
+      if (!authRequired) {
+        setPill(pill, "ok", "免鉴权模式");
+      } else if (ok) {
+        setPill(pill, "ok", "已连接");
+      } else {
+        setPill(pill, "err", token ? "Token 无效" : "未填写");
       }
     }
 
     async function loadAuth() {
       try {
         const res = await api("/api/auth/status");
-        tokenVerified = true;
-        updateHeaderTokenWarn(false);
+        updateTokenStatusUI(true);
         const a = res.auth || {};
         const pill = $("authPill");
         if (a.loggedIn) {
@@ -3680,8 +3590,7 @@ const adminHTML = `<!doctype html>
           $("stAccountSub").textContent = "请前往系统与账号登录";
         }
       } catch (e) {
-        tokenVerified = false;
-        updateHeaderTokenWarn(authRequired);
+        updateTokenStatusUI(false);
         setPill($("authPill"), "err", "需填 Token");
         $("authModeTag").textContent = "-";
       }
@@ -3849,7 +3758,7 @@ const adminHTML = `<!doctype html>
       } catch (e) {
         if (e && e.name === "AbortError") return;
         if (mySeq !== libReqSeq) return;
-        body.innerHTML = '<tr><td colspan="5" class="sub" style="text-align:center;padding:24px">请前往「系统与账号」填写有效的对接 Token</td></tr>';
+        body.innerHTML = '<tr><td colspan="5" class="sub" style="text-align:center;padding:24px">请前往「系统与账号」保存有效的对接 Token</td></tr>';
       }
     }
 
@@ -5282,7 +5191,7 @@ const adminHTML = `<!doctype html>
         card.style.gridColumn = "1 / -1";
         const p = document.createElement("p");
         p.className = "sub";
-        p.textContent = "加载媒体库失败（请前往「系统与账号」填写对接 Token）：" + (e.message || e);
+        p.textContent = "加载媒体库失败（请前往「系统与账号」保存对接 Token）：" + (e.message || e);
         card.append(p);
         g.append(card);
       }
@@ -5680,10 +5589,27 @@ const adminHTML = `<!doctype html>
       }
     });
 
-    function refreshAfterTokenChange() {
-      loadHealth();
+    $("headerTokenWarnBtn").onclick = () => {
+      switchSection("settings");
+      setTimeout(() => {
+        const inp = $("tokenInput");
+        if (inp) { inp.focus(); inp.select(); }
+      }, 60);
+    };
+    $("toggleTokenVisBtn").onclick = () => {
+      const inp = $("tokenInput");
+      inp.type = inp.type === "password" ? "text" : "password";
+    };
+    $("copyTokenBtn").onclick = () => {
+      const val = ($("tokenInput").value || "").trim();
+      if (!val) { toast("当前未填写 Token"); return; }
+      copyText(val, "已复制对接 Token");
+    };
+    $("saveTokenBtn").onclick = () => {
+      token = $("tokenInput").value.trim();
+      localStorage.setItem(TOKEN_KEY, token);
+      toast("Token 已保存");
       loadAuth();
-      loadTokenInfo();
       if (currentSection === "settings" || currentSection === "trailers") { loadSettings(); if (currentSection === "settings") loadActors(); }
       if (currentSection === "library") loadItems();
       if (currentSection === "gallery") loadGallery();
@@ -5693,116 +5619,11 @@ const adminHTML = `<!doctype html>
       if (currentSection === "emby") { loadEmbySettings(); loadEmbyItems(); }
       if ($("mttGwUrl") && $("mttGwUrl").value) updateMttUrls($("mttGwUrl").value);
       connectSSE();
-    }
-
-    $("headerTokenWarnBtn").onclick = () => {
-      switchSection("settings");
-      setTimeout(() => {
-        const inp = $("tokenInput");
-        if (inp) { inp.focus(); inp.select(); }
-      }, 60);
-    };
-
-    $("toggleTokenVisBtn").onclick = () => {
-      const inp = $("tokenInput");
-      inp.type = inp.type === "password" ? "text" : "password";
-    };
-    $("toggleNewTokenVisBtn").onclick = () => {
-      const inp = $("newServerTokenInput");
-      inp.type = inp.type === "password" ? "text" : "password";
-    };
-    $("copyTokenBtn").onclick = () => {
-      const val = ($("tokenInput").value || "").trim();
-      if (!val) { toast("当前未填写 Token"); return; }
-      copyText(val, "已复制当前对接 Token");
-    };
-    $("copyRotatedTokenBtn").onclick = () => {
-      const val = lastRotatedToken || ($("tokenInput").value || "").trim();
-      if (!val) { toast("暂无可复制的新 Token"); return; }
-      copyText(val, "已复制新对接 Token，请粘贴到油猴脚本设置中");
-    };
-
-    $("genServerTokenBtn").onclick = () => {
-      const bytes = new Uint8Array(24);
-      if (window.crypto && crypto.getRandomValues) {
-        crypto.getRandomValues(bytes);
-      } else {
-        for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
-      }
-      let hex = "";
-      for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, "0");
-      const inp = $("newServerTokenInput");
-      inp.value = "db115_" + hex;
-      inp.type = "text";
-      inp.focus();
-      inp.select();
-      toast("已生成新 Token，点击「修改并热生效」即可启用");
-    };
-
-    $("saveTokenBtn").onclick = async () => {
-      const btn = $("saveTokenBtn");
-      if (btn.disabled) return;
-      btn.disabled = true;
-      token = $("tokenInput").value.trim();
-      localStorage.setItem(TOKEN_KEY, token);
-      try {
-        const ok = await loadTokenInfo();
-        refreshAfterTokenChange();
-        toast(ok ? "对接 Token 验证通过，已保存" : "Token 已保存，但服务端鉴权未通过（401）");
-      } finally {
-        btn.disabled = false;
-      }
     };
     $("tokenInput").addEventListener("keydown", (e) => {
       if (e.key === "Enter") $("saveTokenBtn").click();
     });
-
-    $("applyServerTokenBtn").onclick = async () => {
-      const btn = $("applyServerTokenBtn");
-      if (btn.disabled) return;
-      const raw = ($("newServerTokenInput").value || "").trim();
-      if (raw.length < 4 || raw.length > 128) {
-        toast("新 Token 长度需在 4~128 个字符之间");
-        return;
-      }
-      if (!/^[\x21-\x7e]{4,128}$/.test(raw)) {
-        toast("Token 仅支持可见英文字符、数字和符号（不能含空格或中文）");
-        return;
-      }
-      btn.disabled = true;
-      try {
-        const res = await api("/api/auth/token", {
-          method: "PUT",
-          body: JSON.stringify({
-            token: raw,
-            syncEmbyWebhook: $("cfgSyncEmbyWebhook") ? $("cfgSyncEmbyWebhook").checked : true,
-          }),
-        });
-        token = res.token || raw;
-        lastRotatedToken = token;
-        localStorage.setItem(TOKEN_KEY, token);
-        $("tokenInput").value = token;
-        $("newServerTokenInput").value = "";
-        $("newServerTokenInput").type = "password";
-        const box = $("tokenRotateResult");
-        const txt = $("tokenRotateResultText");
-        let summary = "服务端对接 Token 已热重载生效（" + (res.masked || "") + "，" + (res.length || token.length) + " 位）。";
-        if (res.embyWebhookMessage) summary += " " + res.embyWebhookMessage + "。";
-        summary += " 请同步更新 JavDB 油猴脚本中的 API Token。";
-        if (txt) txt.textContent = summary;
-        if (box) box.hidden = false;
-        refreshAfterTokenChange();
-        toast("服务端对接 Token 已热重载生效！");
-      } catch (e) {
-        toast("修改失败：" + (e.message || e));
-      } finally {
-        btn.disabled = false;
-      }
-    };
-    $("newServerTokenInput").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") $("applyServerTokenBtn").click();
-    });
-    $("refreshAuthBtn").onclick = () => { loadAuth(); loadHealth(); loadTokenInfo(); };
+    $("refreshAuthBtn").onclick = () => { loadAuth(); loadHealth(); };
 
     // ==================== AVSCAN MODULE UI ====================
     let avSelectedFile = null;
@@ -7883,7 +7704,6 @@ const adminHTML = `<!doctype html>
         switchSection(initHash);
       }
       loadAuth();
-      loadTokenInfo();
       connectSSE();
       scheduleHealthPoll();
     });

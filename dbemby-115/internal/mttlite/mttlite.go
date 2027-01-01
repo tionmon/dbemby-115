@@ -43,7 +43,6 @@ type Module struct {
 	ms                 *MediaServerService
 	gw                 *gatewayHandler
 	mockMT             *MockMetaTubeServer
-	redactMu           sync.RWMutex
 	extraRedactSecrets []string
 
 	settingsWriteMu sync.Mutex
@@ -139,47 +138,6 @@ func New(opts Options) (*Module, error) {
 	}
 
 	return mod, nil
-}
-
-// AddExtraRedactSecrets appends additional secrets (e.g. hot-rotated parent API tokens)
-// to be scrubbed from diagnostic exports and gateway errors.
-func (m *Module) AddExtraRedactSecrets(secrets ...string) {
-	if m == nil || len(secrets) == 0 {
-		return
-	}
-	m.redactMu.Lock()
-	defer m.redactMu.Unlock()
-	for _, raw := range secrets {
-		s := strings.TrimSpace(raw)
-		if s == "" {
-			continue
-		}
-		dup := false
-		for _, cur := range m.extraRedactSecrets {
-			if cur == s {
-				dup = true
-				break
-			}
-		}
-		if dup {
-			continue
-		}
-		m.extraRedactSecrets = append(m.extraRedactSecrets, s)
-	}
-	if len(m.extraRedactSecrets) > 16 {
-		m.extraRedactSecrets = m.extraRedactSecrets[len(m.extraRedactSecrets)-16:]
-	}
-}
-
-func (m *Module) getExtraRedactSecrets() []string {
-	if m == nil {
-		return nil
-	}
-	m.redactMu.RLock()
-	out := make([]string, len(m.extraRedactSecrets))
-	copy(out, m.extraRedactSecrets)
-	m.redactMu.RUnlock()
-	return out
 }
 
 func (m *Module) runMaintenance(ctx context.Context, backupDir string) {
