@@ -76,10 +76,10 @@ func main() {
 
 	// Acquire single-instance named mutex per outbox directory:
 	// - Normal async flush (tailMs == 0): wait up to 50ms; if another flusher is already active, exit 0 cleanly.
-	// - Shutdown/close flush (tailMs > 0): wait up to 2500ms so trailing close event is guaranteed flushed!
+	// - Shutdown/close flush (tailMs > 0): wait up to 12000ms (exceeds 10s batch timeout) so trailing close event is guaranteed flushed!
 	waitMs := uint32(50)
 	if *tailMs > 0 {
-		waitMs = 2500
+		waitMs = 12000
 	}
 	releaseLock, acquired := acquireFlushLock(outboxDir, waitMs)
 	if !acquired {
@@ -107,31 +107,38 @@ func main() {
 }
 
 func flushAll(cli *http.Client, base, outboxDir string) bool {
-	entries, err := os.ReadDir(outboxDir)
-	if err != nil || len(entries) == 0 {
-		return true
-	}
-
-	var files []string
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
-			continue
-		}
-		files = append(files, filepath.Join(outboxDir, e.Name()))
-	}
-	if len(files) == 0 {
-		return true
-	}
-	sort.Strings(files)
-
 	allHealthy := true
-	for i := 0; i < len(files); i += batchChunkSize {
-		end := i + batchChunkSize
-		if end > len(files) {
-			end = len(files)
+	// Rescan up to 5 passes before releasing the mutex so events written while a batch POST
+	// was in flight are drained immediately instead of stranding until next launch.
+	for pass := 0; pass < 5; pass++ {
+		entries, err := os.ReadDir(outboxDir)
+		if err != nil || len(entries) == 0 {
+			break
 		}
-		if !flushChunk(cli, base, files[i:end]) {
-			allHealthy = false
+
+		var files []string
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
+				continue
+			}
+			files = append(files, filepath.Join(outboxDir, e.Name()))
+		}
+		if len(files) == 0 {
+			break
+		}
+		sort.Strings(files)
+
+		for i := 0; i < len(files); i += batchChunkSize {
+			end := i + batchChunkSize
+			if end > len(files) {
+				end = len(files)
+			}
+			if !flushChunk(cli, base, files[i:end]) {
+				allHealthy = false
+				break
+			}
+		}
+		if !allHealthy {
 			break
 		}
 	}

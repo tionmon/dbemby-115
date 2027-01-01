@@ -4028,9 +4028,10 @@ const adminHTML = `<!doctype html>
         }
         if (j.playItems && j.playItems.length) {
           const isMulti = j.playItems.length > 1;
-          const u = isMulti
+          const fallbackUrl = isMulti
             ? (location.origin + "/m3u/" + encodeURIComponent(j.playItems[0].code) + ".m3u")
-            : (location.origin + "/p/" + encodeURIComponent(j.playItems[0].pickCode) + "/" + encodeURIComponent(j.playItems[0].fileName));
+            : (location.origin + "/p/" + encodeURIComponent(j.playItems[0].pickCode) + "/" + encodeURIComponent(j.playItems[0].fileName).replace(/'/g, "%27"));
+          const u = (j.playRecord && ((isMulti && j.playRecord.m3uUrl) || j.playRecord.shortUrl)) || fallbackUrl;
           rec.act.append(makePlayControl(u, j.code, isJobVr));
         }
         if (j.status === "error" && j.magnet) {
@@ -4183,6 +4184,7 @@ const adminHTML = `<!doctype html>
 
     function connectSSE() {
       if (sse) { sse.close(); sse = null; }
+      if (document.hidden) return;
       if (authRequired && !token) return;
       const qs = token ? ("?token=" + encodeURIComponent(token)) : "";
       sse = new EventSource("/api/jobs/stream" + qs);
@@ -5777,9 +5779,11 @@ const adminHTML = `<!doctype html>
 
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
+        if (sse) { sse.close(); sse = null; }
         closePlaylogSSE();
       } else {
         loadHealth();
+        connectSSE();
         if (galMetaPollPaused) scheduleGalMetaPoll();
         if (currentSection === "playlog") { loadPlaylog(); connectPlaylogSSE(); }
       }
@@ -7908,6 +7912,7 @@ const adminHTML = `<!doctype html>
 
     // ---- Unified Delete Work Modal (Local Index + Emby STRM + 115 Recycle Bin) ----
     let delModalState = null;
+    let delInFlight = false;
     function syncDeleteModalUI() {
       const del115 = $("delOpt115").checked;
       $("delOpt115Wrap").classList.toggle("is-danger", del115);
@@ -7917,11 +7922,13 @@ const adminHTML = `<!doctype html>
       const btn = $("delWorkConfirmBtn");
       btn.textContent = del115 ? "确认删除（含 115 网盘）" : "确认删除";
     }
-    function closeDeleteWorkModal() {
+    function closeDeleteWorkModal(force) {
+      if (delInFlight && !force) return;
       $("deleteWorkModal").hidden = true;
       delModalState = null;
     }
     function openDeleteWorkModal(opts) {
+      if (delInFlight) return;
       delModalState = opts || {};
       $("delWorkTitle").textContent = "删除 " + (opts.code || opts.pickCode || "作品");
       $("delWorkDesc").textContent = opts.desc || "";
@@ -7933,13 +7940,13 @@ const adminHTML = `<!doctype html>
       $("deleteWorkModal").hidden = false;
     }
     $("delOpt115").onchange = syncDeleteModalUI;
-    $("delWorkClose").onclick = closeDeleteWorkModal;
-    $("delWorkCancelBtn").onclick = closeDeleteWorkModal;
+    $("delWorkClose").onclick = () => closeDeleteWorkModal(false);
+    $("delWorkCancelBtn").onclick = () => closeDeleteWorkModal(false);
     $("deleteWorkModal").addEventListener("click", (e) => {
-      if (e.target === $("deleteWorkModal")) closeDeleteWorkModal();
+      if (e.target === $("deleteWorkModal")) closeDeleteWorkModal(false);
     });
     $("delWorkConfirmBtn").onclick = async () => {
-      if (!delModalState) return;
+      if (!delModalState || delInFlight) return;
       const btn = $("delWorkConfirmBtn");
       if (btn.disabled) return;
       const deleteLocal = $("delOptLocal").checked;
@@ -7949,6 +7956,7 @@ const adminHTML = `<!doctype html>
         toast("请至少勾选一项要删除的内容");
         return;
       }
+      delInFlight = true;
       btn.disabled = true;
       btn.textContent = delete115 ? "正在删除 115 与本地…" : "正在删除…";
       const curState = delModalState;
@@ -7963,12 +7971,21 @@ const adminHTML = `<!doctype html>
             delete115,
           }),
         });
-        closeDeleteWorkModal();
+        if ((deleteLocal || delete115) && curState.code && typeof normCodeKey === "function") {
+          const k = normCodeKey(curState.code);
+          if (k) {
+            avWorkStatusMap.delete(k);
+            avWorkPreviewCache.delete(k);
+            if (typeof triggerAvCardRefresh === "function") triggerAvCardRefresh(k);
+          }
+        }
+        closeDeleteWorkModal(true);
         toast((curState.code || curState.pickCode || "") + "：" + (res.message || "已删除"));
         if (typeof curState.onDone === "function") curState.onDone(res);
       } catch (e) {
         toast("删除失败：" + (e.message || e));
       } finally {
+        delInFlight = false;
         btn.disabled = false;
         syncDeleteModalUI();
       }

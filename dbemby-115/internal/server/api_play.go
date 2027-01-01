@@ -1,7 +1,9 @@
 package server
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -342,7 +344,10 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 		Root  string `json:"root"`
 		Prune *bool  `json:"prune"`
 	}
-	_ = readJSONBody(r, &body)
+	if err := readJSONBody(r, &body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
+		return
+	}
 	root := strings.TrimSpace(body.Root)
 	if !isSafeRootPath(root) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid root path"})

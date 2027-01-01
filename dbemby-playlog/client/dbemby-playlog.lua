@@ -535,8 +535,14 @@ mp.register_event("playback-restart", function()
   if not state or state.closed then return end
   state.last_tick = mp.get_time()
   if state.resume_seeking then
-    state.resume_seeking = false
-    sample_current_pos()
+    if state.ignore_next_seek then
+      return
+    end
+    local tp = mp.get_property_number("time-pos")
+    if tp and state.resume_target_pos and math.abs(tp - state.resume_target_pos) <= 10 then
+      state.resume_seeking = false
+      sample_current_pos()
+    end
     return
   end
   if not state.user_seek_pending then return end

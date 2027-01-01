@@ -776,7 +776,7 @@ func TestServer_Play302CacheAndMCPCompat(t *testing.T) {
 	}
 	rDelPlKey.Body.Close()
 
-	// 19d. /api/playlog/retention/run accepts keepDays payload and persists it.
+	// 19d. /api/playlog/retention/run honors one-off keepDays WITHOUT mutating saved scheduled rule (14).
 	runRetReq, _ := http.NewRequest("POST", ts.URL+"/api/playlog/retention/run", bytes.NewBufferString(`{"keepDays":45}`))
 	runRetReq.Header.Set("Content-Type", "application/json")
 	runRetReq.Header.Set("Authorization", "Bearer secret-token")
@@ -793,8 +793,8 @@ func TestServer_Play302CacheAndMCPCompat(t *testing.T) {
 	}
 	_ = json.NewDecoder(rRunRet.Body).Decode(&runRetOut)
 	rRunRet.Body.Close()
-	if !runRetOut.OK || runRetOut.KeepDays != 45 || runRetOut.Retention.KeepDays != 45 {
-		t.Fatalf("expected keepDays=45 to be applied, got %+v", runRetOut)
+	if !runRetOut.OK || runRetOut.KeepDays != 45 || runRetOut.Retention.KeepDays != 14 {
+		t.Fatalf("expected one-off keepDays=45 while preserving saved retention keepDays=14, got %+v", runRetOut)
 	}
 
 	// 19e. /api/library/metadata/refresh rejects malformed JSON with 400.
@@ -1001,4 +1001,23 @@ func TestWorkDelete115AndSafetyGuard(t *testing.T) {
 	if len(md.deletedIDs) != 3 || len(store.LookupByCode("VRTM-999")) != 0 {
 		t.Fatalf("expected 2 files + 1 empty folder deleted on 115 and 0 left in store, got deletedIDs=%v", md.deletedIDs)
 	}
+
+	// 3. Mismatched pickCode vs code MUST be rejected with 400 so it never deletes another work's Emby item!
+	r3, _ := postDel(`{"code":"OTHER-888","pickCode":"pc_outside","deleteLocal":true,"deleteEmby":true,"delete115":false}`)
+	if r3.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for mismatched pickCode vs code, got %d", r3.StatusCode)
+	}
+	if len(store.LookupByCode("SAFE-001")) != 1 {
+		t.Fatal("SAFE-001 must remain untouched when pickCode/code mismatch")
+	}
+
+	// 4. Invalid JSON on /api/playlog/retention/run must return 400 instead of silently deleting everything
+	badRunReq, _ := http.NewRequest("POST", ts.URL+"/api/playlog/retention/run", strings.NewReader(`{bad-json`))
+	badRunReq.Header.Set("Authorization", "Bearer del-secret")
+	badRunReq.Header.Set("Content-Type", "application/json")
+	rBadRun, err := http.DefaultClient.Do(badRunReq)
+	if err != nil || rBadRun.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid retention/run json, got err=%v resp=%v", err, rBadRun)
+	}
+	rBadRun.Body.Close()
 }

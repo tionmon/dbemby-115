@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -12,8 +13,12 @@ import (
 	"dbemby-115/internal/playlog"
 )
 
-// LAN-direct player telemetry & auto-resume endpoints (no token required so local MPV works seamlessly).
+// LAN-direct player telemetry & auto-resume endpoints (no token required on private LAN/loopback so local MPV works seamlessly).
 func (s *Server) handlePlaylogReport(w http.ResponseWriter, r *http.Request) {
+	if !s.isAuthenticated(r) && !isPrivateLANRequest(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "Unauthorized"})
+		return
+	}
 	var ev playlog.PlayEvent
 	if err := readJSONBody(r, &ev); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
@@ -35,6 +40,10 @@ func (s *Server) handlePlaylogReport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePlaylogBatch(w http.ResponseWriter, r *http.Request) {
+	if !s.isAuthenticated(r) && !isPrivateLANRequest(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "Unauthorized"})
+		return
+	}
 	var body struct {
 		Events []playlog.PlayEvent `json:"events"`
 	}
@@ -69,6 +78,10 @@ func (s *Server) handlePlaylogBatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePlaylogResume(w http.ResponseWriter, r *http.Request) {
+	if !s.isAuthenticated(r) && !isPrivateLANRequest(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "Unauthorized"})
+		return
+	}
 	code := r.URL.Query().Get("code")
 	pc := r.URL.Query().Get("pickcode")
 	if pc == "" {
@@ -122,13 +135,27 @@ func (s *Server) handlePlaylogStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
-	if _, err := io.WriteString(w, "event: connected\ndata: {\"ok\":true}\n\n"); err != nil {
+	rc := http.NewResponseController(w)
+	writeSSE := func(payload string) error {
+		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		_, err := io.WriteString(w, payload)
+		if err == nil {
+			flusher.Flush()
+		}
+		_ = rc.SetWriteDeadline(time.Time{})
+		return err
+	}
+	ch, unsub := s.playlog.Subscribe()
+	if ch == nil {
+		http.Error(w, "too many stream clients", http.StatusServiceUnavailable)
 		return
 	}
-	flusher.Flush()
-
-	ch, unsub := s.playlog.Subscribe()
 	defer unsub()
+
+	if err := writeSSE("event: connected\ndata: {\"ok\":true}\n\n"); err != nil {
+		return
+	}
+
 	ticker := time.NewTicker(25 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -138,15 +165,13 @@ func (s *Server) handlePlaylogStream(w http.ResponseWriter, r *http.Request) {
 		case <-s.shutdownCtx.Done():
 			return
 		case <-ch:
-			if _, err := io.WriteString(w, "event: update\ndata: {\"ts\":"+strconv.FormatInt(time.Now().UnixMilli(), 10)+"}\n\n"); err != nil {
+			if err := writeSSE("event: update\ndata: {\"ts\":" + strconv.FormatInt(time.Now().UnixMilli(), 10) + "}\n\n"); err != nil {
 				return
 			}
-			flusher.Flush()
 		case <-ticker.C:
-			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+			if err := writeSSE(": ping\n\n"); err != nil {
 				return
 			}
-			flusher.Flush()
 		}
 	}
 }
@@ -223,7 +248,10 @@ func (s *Server) handlePlaylogRetentionRun(w http.ResponseWriter, r *http.Reques
 	var body struct {
 		KeepDays *int `json:"keepDays"`
 	}
-	_ = readJSONBody(r, &body)
+	if err := readJSONBody(r, &body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
+		return
+	}
 
 	cfg := s.playlog.GetRetention()
 	keepDays := cfg.KeepDays
@@ -233,10 +261,6 @@ func (s *Server) handlePlaylogRetentionRun(w http.ResponseWriter, r *http.Reques
 			keepDays = 0
 		} else if keepDays > 3650 {
 			keepDays = 3650
-		}
-		if keepDays != cfg.KeepDays {
-			cfg.KeepDays = keepDays
-			_, _ = s.playlog.UpdateRetention(cfg)
 		}
 	}
 	n, err := s.playlog.CleanByKeepDays(keepDays)

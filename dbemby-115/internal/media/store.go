@@ -706,15 +706,27 @@ func (s *Store) DeletePickCode(pickCode string) (bool, error) {
 }
 
 // PruneUnderPrefix removes items under a synced folder prefix that are no longer in validPickCodes.
-// Computes stale set directly from RAM O(N) instead of full SQLite SUBSTR table scan.
 func (s *Store) PruneUnderPrefix(prefix string, validPickCodes map[string]struct{}) (int, error) {
+	return s.PruneUnderPrefixBefore(prefix, validPickCodes, 0)
+}
+
+// PruneUnderPrefixBefore removes items under a synced folder prefix that are no longer in validPickCodes,
+// skipping any items updated at or after cutoffSec (when cutoffSec > 0) so concurrent pushes during a sync
+// are never accidentally pruned.
+func (s *Store) PruneUnderPrefixBefore(prefix string, validPickCodes map[string]struct{}, cutoffSec int64) (int, error) {
 	normPrefix := strings.TrimRight(NormalizeWebDAVPath(prefix), "/") + "/"
+
+	s.dbWriteMu.Lock()
+	defer s.dbWriteMu.Unlock()
 
 	s.mu.RLock()
 	var stale []string
 	for pc, it := range s.byPickCode {
 		if strings.HasPrefix(it.WebDAVPath, normPrefix) {
 			if _, keep := validPickCodes[pc]; !keep {
+				if cutoffSec > 0 && it.UpdatedAt >= cutoffSec {
+					continue
+				}
 				stale = append(stale, pc)
 			}
 		}
@@ -724,37 +736,31 @@ func (s *Store) PruneUnderPrefix(prefix string, validPickCodes map[string]struct
 		return 0, nil
 	}
 
-	s.dbWriteMu.Lock()
 	tx, err := s.db.Begin()
 	if err != nil {
-		s.dbWriteMu.Unlock()
 		return 0, err
 	}
 	stmt, err := tx.Prepare(`DELETE FROM media_items WHERE pick_code = ?`)
 	if err != nil {
 		_ = tx.Rollback()
-		s.dbWriteMu.Unlock()
 		return 0, err
 	}
 	for _, pc := range stale {
 		if _, err := stmt.Exec(pc); err != nil {
 			_ = stmt.Close()
 			_ = tx.Rollback()
-			s.dbWriteMu.Unlock()
 			return 0, err
 		}
 	}
 	_ = stmt.Close()
 	if err := tx.Commit(); err != nil {
 		_ = tx.Rollback()
-		s.dbWriteMu.Unlock()
 		return 0, err
 	}
 
 	s.mu.Lock()
 	s.deleteMemoryLocked(stale...)
 	s.mu.Unlock()
-	s.dbWriteMu.Unlock()
 	return len(stale), nil
 }
 
@@ -1163,11 +1169,13 @@ func (s *Store) UpsertActor(rec ActorRecord) (ActorRecord, error) {
 			note       = excluded.note,
 			updated_at = excluded.updated_at
 	`, rec.Name, rec.JavDBID, rec.Kind, rec.Avatar, rec.Note, rec.UpdatedAt)
+	if err == nil {
+		s.refreshActorsCacheFromDB()
+	}
 	s.dbWriteMu.Unlock()
 	if err != nil {
 		return ActorRecord{}, err
 	}
-	s.refreshActorsCacheFromDB()
 	return rec, nil
 }
 
@@ -1179,13 +1187,16 @@ func (s *Store) DeleteActor(name string) (bool, error) {
 	}
 	s.dbWriteMu.Lock()
 	res, err := s.db.Exec(`DELETE FROM actors WHERE name = ?`, clean)
+	var n int64
+	if err == nil {
+		n, _ = res.RowsAffected()
+		if n > 0 {
+			s.refreshActorsCacheFromDB()
+		}
+	}
 	s.dbWriteMu.Unlock()
 	if err != nil {
 		return false, err
-	}
-	n, _ := res.RowsAffected()
-	if n > 0 {
-		s.refreshActorsCacheFromDB()
 	}
 	return n > 0, nil
 }

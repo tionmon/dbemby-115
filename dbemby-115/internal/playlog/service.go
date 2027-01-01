@@ -95,10 +95,10 @@ type Service struct {
 	subMu sync.Mutex
 	subs  map[chan struct{}]struct{}
 
-	retMu      sync.RWMutex
-	retention  RetentionConfig
-	sched      *CronSchedule
-	lastMinute int64
+	retMu         sync.RWMutex
+	retention     RetentionConfig
+	sched         *CronSchedule
+	lastMinuteKey string
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -160,9 +160,15 @@ func (s *Service) Close() {
 	s.wg.Wait()
 }
 
+const maxPlaylogSSESubscribers = 64
+
 func (s *Service) Subscribe() (chan struct{}, func()) {
-	ch := make(chan struct{}, 2)
 	s.subMu.Lock()
+	if len(s.subs) >= maxPlaylogSSESubscribers {
+		s.subMu.Unlock()
+		return nil, func() {}
+	}
+	ch := make(chan struct{}, 2)
 	s.subs[ch] = struct{}{}
 	s.subMu.Unlock()
 	return ch, func() {
@@ -290,6 +296,12 @@ func (s *Service) UpdateRetention(in RetentionConfig) (RetentionConfig, error) {
 }
 
 func (s *Service) runScheduler() {
+	s.retMu.Lock()
+	if s.lastMinuteKey == "" && s.retention.LastCleanAt > 0 {
+		s.lastMinuteKey = time.UnixMilli(s.retention.LastCleanAt).In(time.Local).Format("2006-01-02 15:04")
+	}
+	s.retMu.Unlock()
+
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -297,19 +309,19 @@ func (s *Service) runScheduler() {
 		case <-s.stopCh:
 			return
 		case now := <-ticker.C:
-			minuteKey := now.Unix() / 60
+			minuteKey := now.In(time.Local).Format("2006-01-02 15:04")
 			s.retMu.RLock()
 			enabled := s.retention.Enabled
 			sc := s.sched
 			keepDays := s.retention.KeepDays
-			lastMin := s.lastMinute
+			lastMin := s.lastMinuteKey
 			s.retMu.RUnlock()
 			if !enabled || sc == nil || minuteKey == lastMin {
 				continue
 			}
 			if sc.Matches(now) {
 				s.retMu.Lock()
-				s.lastMinute = minuteKey
+				s.lastMinuteKey = minuteKey
 				s.retMu.Unlock()
 				n, err := s.CleanByKeepDays(keepDays)
 				if err != nil {
@@ -431,6 +443,14 @@ var playlogFileReplacer = strings.NewReplacer("\r", "", "\n", "")
 func preparePlayEvent(ev PlayEvent, now int64) (PlayEvent, string, error) {
 	if ev.ClientTSMs <= 0 {
 		ev.ClientTSMs = now
+	} else {
+		const maxPastMs = int64(7 * 24 * time.Hour / time.Millisecond)
+		const maxFutureMs = int64(5 * time.Minute / time.Millisecond)
+		if ev.ClientTSMs < now-maxPastMs {
+			ev.ClientTSMs = now - maxPastMs
+		} else if ev.ClientTSMs > now+maxFutureMs {
+			ev.ClientTSMs = now + maxFutureMs
+		}
 	}
 	if strings.TrimSpace(ev.Player) == "" {
 		ev.Player = "mpv"
@@ -661,7 +681,9 @@ func ingestPreparedEvent(st *playlogTxStmts, ev PlayEvent, workKey string, now i
 			_, err = st.progUpdOld.Exec(newTotalWatch, newPlayCount, now, workKey)
 			return err == nil, false, err
 		}
-		preservePos := (ev.Event == "start" || (ev.Event == "close" && effSeeks == 0 && effWatched < 2)) && ev.PositionSec < 2 && curPos >= 15
+		// Preserve existing resume position (>=15s) when a fresh "start" event arrives before resume completes
+		// (e.g. slow 1.5s resume lookup timeout at 2.5s), or on instant un-seeked close.
+		preservePos := ((ev.Event == "start" && (ev.PositionSec < 2 || effWatched < 5)) || (ev.Event == "close" && effSeeks == 0 && effWatched < 2 && ev.PositionSec < 2)) && curPos >= 15
 		if preservePos {
 			_, err = st.progUpdKeep.Exec(newPlayCount, ev.Event, ev.SessionID, ev.Seq, ev.ClientTSMs, now, workKey)
 			return err == nil, false, err

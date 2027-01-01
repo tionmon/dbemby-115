@@ -589,6 +589,23 @@ func (g *gatewayHandler) handleTranslate(w http.ResponseWriter, r *http.Request)
 		writeGatewayError(w, http.StatusBadRequest, "q is required")
 		return
 	}
+	// Require explicit auth on cross-origin browser requests or explicit paid ?engine= overrides
+	// to prevent drive-by browser CSRF or unauthenticated paid API quota burn while keeping LAN
+	// Emby MetaTube plugin calls (?engine=googlefree) seamless.
+	authed, _ := g.mod.auth.IsAuthenticated(r)
+	if !authed {
+		isPaidReqEngine := false
+		switch strings.ToLower(reqEngine) {
+		case "openai", "deepl", "google", "baidu":
+			isPaidReqEngine = true
+		}
+		if strings.TrimSpace(r.Header.Get("Origin")) != "" ||
+			strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") ||
+			isPaidReqEngine {
+			writeGatewayError(w, http.StatusUnauthorized, "Unauthorized")
+			return
+		}
+	}
 	isAutoFrom := rawFrom == "" || strings.EqualFold(rawFrom, "auto")
 	if from == "" {
 		from = "auto"

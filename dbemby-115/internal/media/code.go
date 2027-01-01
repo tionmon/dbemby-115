@@ -31,12 +31,13 @@ var excludedPrefixes = map[string]struct{}{
 var (
 	reFC2       = regexp.MustCompile(`(?i)FC2[-\s_]*PPV[-\s_]*(\d{6,9})`)
 	reTokyoHot  = regexp.MustCompile(`(?i)TOKYO[-\s_]*HOT[-\s_]*N?[-\s_]*(\d{3,5})`)
+	reDateCode  = regexp.MustCompile(`(?i)(?:^|[^A-Z0-9])(1PON(?:DO)?|CARIB(?:BEAN(?:COM)?)?|10MUSUME|PACO(?:PAMA)?|HEYZO|HEYDOUGA)[-\s_]*(\d{6})[-_](\d{2,4})(?:$|[^A-Z0-9])`)
 	reAlphaCode = regexp.MustCompile(`(?i)(?:^|[^A-Z0-9])([A-Z]{2,10})[-_\s]*(\d{2,5})(?:$|[^A-Z0-9])`)
 	reAlnumCode = regexp.MustCompile(`(?i)(?:^|[^A-Z0-9])([A-Z0-9]{2,10})[-_\s]+(\d{2,5})(?:$|[^A-Z0-9])`)
 	reSeasonTag = regexp.MustCompile(`(?i)^S\d+E?$`)
 	reHasAlpha  = regexp.MustCompile(`[A-Z]`)
 	reCDPart      = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:CD|PART|PT|DISC|DISK|VOL|VOLUME|EP)[-_.\s\[\](){}]*0*(\d{1,3}|[ab])(?:$|[^A-Za-z0-9])`)
-	reVR          = regexp.MustCompile(`(?i)(?:_180_|_360_|180X180|(?:LR|TB|SBS|OU)[-_.]?(?:180|360)|MKX\d{3}|FISHEYE\d{3}|3DH|3DV|VR180|VR360|VR[_-]?(?:[2468]K|V\d)|[2468]K[_-]?VR|(?:^|[^A-Z0-9])(?:[A-Z0-9]{1,6}VR|VR[A-Z]{1,6}|VR)[-_]?\d{2,6}(?:$|[^A-Z0-9]))`)
+	reVR          = regexp.MustCompile(`(?i)(?:(?:^|[^A-Z0-9])(?:180|360)[-_.]?(?:LR|TB|SBS|OU|DH|DV|DEG|VR|3D)(?:$|[^A-Z0-9])|180X180|(?:^|[^A-Z0-9])(?:LR|TB|SBS|OU)[-_.]?(?:180|360)(?:$|[^A-Z0-9])|MKX\d{3}|FISHEYE\d{3}|(?:^|[^A-Z0-9])(?:3DH|3DV|SBS180|SBS360|VR180|VR360)(?:$|[^A-Z0-9])|VR[_-]?(?:[2468]K|V\d)|[2468]K[_-]?VR|(?:^|[^A-Z0-9])(?:[A-Z0-9]{1,6}VR|VR[A-Z]{1,6}|VR)[-_]?\d{2,6}(?:$|[^A-Z0-9]))`)
 	reDomain      = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:[A-Za-z0-9-]+\.)+(?:com|net|org|co|la|cc|tv|me|vip|xyz)(?:$|[^A-Za-z0-9])`)
 	reBracketDom  = regexp.MustCompile(`(?i)^\s*(?:\[[^\]]*(?:\.com|\.net|\.org|\.co|\.la|\.cc|\.tv|\.me|\.vip|\.xyz)[^\]]*\]|\([^)]*(?:\.com|\.net|\.org|\.co|\.la|\.cc|\.tv|\.me|\.vip|\.xyz)[^)]*\)|【[^】]*(?:\.com|\.net|\.org|\.co|\.la|\.cc|\.tv|\.me|\.vip|\.xyz)[^】]*】)\s*`)
 	reLeadingDom  = regexp.MustCompile(`(?i)^\s*(?:[A-Za-z0-9-]+\.)+(?:com|net|org|co|la|cc|tv|me|vip|xyz)(?:[/_-]+|\s+)`)
@@ -106,6 +107,9 @@ func ExtractCode(text string) string {
 	}
 	if m := reTokyoHot.FindStringSubmatch(raw); len(m) == 2 {
 		return "TOKYO-HOT-N" + m[1]
+	}
+	if m := reDateCode.FindStringSubmatch(raw); len(m) == 4 {
+		return strings.ToUpper(m[1]) + "-" + m[2] + "-" + m[3]
 	}
 	for _, re := range []*regexp.Regexp{reAlphaCode, reAlnumCode} {
 		for _, m := range re.FindAllStringSubmatch(raw, -1) {

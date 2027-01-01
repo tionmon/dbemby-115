@@ -245,16 +245,43 @@ func (s *Server) dispatchMCPTool(ctx context.Context, name string, args map[stri
 		if len(urls) == 0 {
 			return nil, fmt.Errorf("urls 不能为空")
 		}
-		hash, err := s.client.AddOfflineDownload(ctx, urls[0], saveDir)
-		if err != nil {
-			return nil, err
+		results := make([]map[string]any, 0, len(urls))
+		successCount := 0
+		failedCount := 0
+		firstHash := ""
+		var firstErr error
+		for _, u := range urls {
+			cleanURL := strings.TrimSpace(u)
+			if cleanURL == "" {
+				continue
+			}
+			hash, err := s.client.AddOfflineDownload(ctx, cleanURL, saveDir)
+			if err != nil {
+				failedCount++
+				if firstErr == nil {
+					firstErr = err
+				}
+				results = append(results, map[string]any{"state": false, "error": err.Error(), "url": cleanURL})
+				continue
+			}
+			successCount++
+			if firstHash == "" {
+				firstHash = hash
+			}
+			results = append(results, map[string]any{"state": true, "info_hash": hash, "url": cleanURL})
+		}
+		if successCount == 0 {
+			if firstErr != nil {
+				return nil, firstErr
+			}
+			return nil, fmt.Errorf("urls 不能为空")
 		}
 		return map[string]any{
 			"state":     true,
-			"success":   1,
-			"failed":    0,
-			"info_hash": hash,
-			"results":   []map[string]any{{"state": true, "info_hash": hash, "url": urls[0]}},
+			"success":   successCount,
+			"failed":    failedCount,
+			"info_hash": firstHash,
+			"results":   results,
 		}, nil
 
 	case "get_offline_tasks":
@@ -302,10 +329,19 @@ func (s *Server) dispatchMCPTool(ctx context.Context, name string, args map[stri
 		return map[string]any{"state": true}, nil
 
 	case "batch_rename":
-		rawMap, _ := args["renames"].(map[string]any)
+		rawMap, ok := args["renames"].(map[string]any)
+		if !ok || len(rawMap) == 0 {
+			return nil, fmt.Errorf("renames 不能为空")
+		}
 		renames := make(map[string]string, len(rawMap))
 		for k, v := range rawMap {
-			renames[k] = fmt.Sprint(v)
+			fid := strings.TrimSpace(k)
+			name, okStr := v.(string)
+			name = strings.TrimSpace(name)
+			if fid == "" || !okStr || name == "" {
+				return nil, fmt.Errorf("renames 包含无效条目（file_id=%q）", k)
+			}
+			renames[fid] = name
 		}
 		if err := s.client.BatchRename(ctx, renames); err != nil {
 			return nil, err

@@ -133,9 +133,9 @@ func (s *Server) handleTranslateTest(w http.ResponseWriter, r *http.Request) {
 	_ = readJSONBody(r, &body)
 
 	cfg := s.translator.Config()
-	savedHost := ""
-	if su, err := url.Parse(strings.TrimSpace(cfg.OpenAIBaseURL)); err == nil {
-		savedHost = strings.ToLower(strings.TrimSpace(su.Host))
+	savedOrigin := ""
+	if su, err := url.Parse(strings.TrimSpace(cfg.OpenAIBaseURL)); err == nil && su != nil && su.Scheme != "" && su.Host != "" {
+		savedOrigin = strings.ToLower(strings.TrimSpace(su.Scheme)) + "://" + strings.ToLower(strings.TrimSpace(su.Host))
 	}
 	if body.Provider != nil {
 		cfg.Provider = strings.TrimSpace(*body.Provider)
@@ -145,14 +145,23 @@ func (s *Server) handleTranslateTest(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.OpenAIBaseURL != nil {
 		newBase := strings.TrimSpace(*body.OpenAIBaseURL)
-		if newBase != "" {
+		if newBase == "" {
+			if body.OpenAIAPIKey == nil || strings.TrimSpace(*body.OpenAIAPIKey) == "" {
+				cfg.OpenAIAPIKey = ""
+			}
+		} else {
 			nu, err := url.Parse(newBase)
-			if err != nil || (nu.Scheme != "http" && nu.Scheme != "https") || nu.Hostname() == "" {
+			sch := ""
+			if nu != nil {
+				sch = strings.ToLower(strings.TrimSpace(nu.Scheme))
+			}
+			if err != nil || (sch != "http" && sch != "https") || nu.Hostname() == "" {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "OpenAI Base URL 必须为有效的 http:// 或 https:// URL"})
 				return
 			}
-			// Prevent secret exfiltration: changing OpenAI host without supplying a new API key drops the saved key.
-			if strings.ToLower(strings.TrimSpace(nu.Host)) != savedHost && (body.OpenAIAPIKey == nil || strings.TrimSpace(*body.OpenAIAPIKey) == "") {
+			newOrigin := sch + "://" + strings.ToLower(strings.TrimSpace(nu.Host))
+			// Prevent secret exfiltration: changing OpenAI scheme or host without supplying a new API key drops the saved key.
+			if newOrigin != savedOrigin && (body.OpenAIAPIKey == nil || strings.TrimSpace(*body.OpenAIAPIKey) == "") {
 				cfg.OpenAIAPIKey = ""
 			}
 		}

@@ -180,10 +180,26 @@ func buildDynamicCodeStripper(code string) *regexp.Regexp {
 	return regexp.MustCompile(`(?i)` + regexp.QuoteMeta(norm) + `()`)
 }
 
+// toUpperASCII uppercases only ASCII 'a'..'z' so byte length and UTF-8 offsets match s 1:1 (never panics on non-ASCII case length changes).
+func toUpperASCII(s string) string {
+	b := []byte(s)
+	changed := false
+	for i, c := range b {
+		if c >= 'a' && c <= 'z' {
+			b[i] = c - ('a' - 'A')
+			changed = true
+		}
+	}
+	if !changed {
+		return s
+	}
+	return string(b)
+}
+
 // stripCodeDynamic removes code occurrences using the precompiled codeRe plus zero-regex ASCII case-insensitive sweeps.
 func stripCodeDynamic(text string, codeRe *regexp.Regexp, code string) string {
 	s := codeRe.ReplaceAllString(text, " $1")
-	norm := strings.ToUpper(strings.TrimSpace(code))
+	norm := toUpperASCII(strings.TrimSpace(code))
 	if norm == "" {
 		return s
 	}
@@ -193,7 +209,7 @@ func stripCodeDynamic(text string, codeRe *regexp.Regexp, code string) string {
 			continue
 		}
 		for {
-			idx := strings.Index(strings.ToUpper(s), v)
+			idx := strings.Index(toUpperASCII(s), v)
 			if idx < 0 {
 				break
 			}
@@ -429,9 +445,9 @@ func analyzeVideoBatch(largeVideos []drive.FileItem, code string, parentHints ma
 	}
 	sharedPrefixLen := commonPathPrefixLen(hintSegs)
 
-	// Pass 0: detect batch-level VR / multi-quality context so "SP" (Smartphone low-res) vs Special episode is 100% accurate.
+	// Pass 0: detect batch-level VR context so "SP" (Smartphone low-res) is ONLY treated as low-res in VR batches
+	// (preventing 2D bonus specials like ABP-123-SP.mp4 / SP1.mp4 from being deleted when main video has 1080p/HD/4K!).
 	isVRBatch := media.DetectIsVR(code, "")
-	hasHighQualityInBatch := false
 	for _, f := range largeVideos {
 		hint := ""
 		if parentHints != nil {
@@ -440,22 +456,10 @@ func analyzeVideoBatch(largeVideos []drive.FileItem, code string, parentHints ma
 		joined := f.Name + " " + hint
 		if media.DetectIsVR(code, joined) || reProjection.MatchString(joined) || reVRToken.MatchString(joined) {
 			isVRBatch = true
-		}
-		ext := filepath.Ext(f.Name)
-		stem := stripCodeDynamic(stripAdDomains(strings.TrimSuffix(f.Name, ext)), codeRe, code)
-		probeText := stem + " " + stripCodeDynamic(hint, codeRe, code)
-		if reKQuality.MatchString(probeText) || rePQuality.MatchString(probeText) || rePixelDims.MatchString(probeText) {
-			hasHighQualityInBatch = true
-		} else {
-			for _, m := range reNamedTier.FindAllStringSubmatch(probeText, -1) {
-				if len(m) >= 2 && strings.ToLower(m[1]) != "sp" {
-					hasHighQualityInBatch = true
-					break
-				}
-			}
+			break
 		}
 	}
-	treatSPAsLowRes := isVRBatch || hasHighQualityInBatch
+	treatSPAsLowRes := isVRBatch
 
 	metas := make([]videoMeta, len(largeVideos))
 	for i, f := range largeVideos {

@@ -35,7 +35,7 @@ import (
 	"dbemby-115/internal/translate"
 )
 
-const Version = "1.8.5"
+const Version = "1.8.6"
 
 const metaKeyAPIToken = "api_token_v1"
 
@@ -519,10 +519,14 @@ func (s *Server) Handler() http.Handler {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		// Restore default 30s body read deadline on standard mutating APIs (streaming uploads like /api/avscan/search override it via ResponseController).
-		if (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete) && r.URL.Path != "/api/avscan/search" {
+		// Apply a 30s body read deadline ONLY when a request body is actually present (ContentLength != 0),
+		// and clear the deadline as soon as the body is closed so long-running handlers (>30s) never hit
+		// backgroundRead i/o timeout cancellation.
+		if (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete) &&
+			r.URL.Path != "/api/avscan/search" && r.ContentLength != 0 && r.Body != nil {
 			rc := http.NewResponseController(w)
 			_ = rc.SetReadDeadline(time.Now().Add(30 * time.Second))
+			r.Body = &deadlineClearingBody{ReadCloser: r.Body, rc: rc}
 		}
 		if shouldSkipDynamicGzip(r) {
 			s.mux.ServeHTTP(w, r)
@@ -532,6 +536,36 @@ func (s *Server) Handler() http.Handler {
 		s.mux.ServeHTTP(gzw, r)
 		gzw.Finish()
 	})
+}
+
+type deadlineClearingBody struct {
+	io.ReadCloser
+	rc   *http.ResponseController
+	once sync.Once
+}
+
+func (b *deadlineClearingBody) Close() error {
+	b.once.Do(func() {
+		if b.rc != nil {
+			_ = b.rc.SetReadDeadline(time.Time{})
+		}
+	})
+	return b.ReadCloser.Close()
+}
+
+func isPrivateLANRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	// Reject proxied public requests forwarded via X-Forwarded-For / X-Real-IP without token auth.
+	if strings.TrimSpace(r.Header.Get("X-Forwarded-For")) != "" || strings.TrimSpace(r.Header.Get("X-Real-IP")) != "" {
+		return false
+	}
+	host := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return isPrivateOrLoopbackHost(host)
 }
 
 func (s *Server) isAuthenticated(r *http.Request) bool {

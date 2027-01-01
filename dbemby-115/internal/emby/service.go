@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -245,14 +246,28 @@ func (s *Service) resolvePlayBaseURL(cfg Config, requestBase string) string {
 	return s.defaultPlayBaseURL
 }
 
+func isLoopbackURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
 func (s *Service) effectiveMTTBaseURL() string {
+	playBase := s.effectivePlayBaseURL()
 	if s.mtt != nil {
 		if pub := strings.TrimRight(strings.TrimSpace(s.mtt.Settings().PublicBaseURL), "/"); pub != "" {
-			return pub
+			// When MTT still holds the default 127.0.0.1 address while a LAN PlayBaseURL is configured,
+			// prefer the LAN URL so Docker Emby can fetch trailers/images over the host network.
+			if !isLoopbackURL(pub) || playBase == "" || isLoopbackURL(playBase) {
+				return pub
+			}
 		}
 	}
-	if base := s.effectivePlayBaseURL(); base != "" {
-		return base + "/mtt"
+	if playBase != "" {
+		return playBase + "/mtt"
 	}
 	return "http://127.0.0.1:11513/mtt"
 }
@@ -264,11 +279,19 @@ func (s *Service) syncToMTTIfEnabled(cfg Config) {
 	msType := "emby"
 	msURL := cfg.ServerURL
 	msKey := cfg.APIKey
-	_, _ = s.mtt.UpdateSettingsPatch(&mttlite.RuntimeSettingsPatch{
+	patch := &mttlite.RuntimeSettingsPatch{
 		MediaServerType:   &msType,
 		MediaServerURL:    &msURL,
 		MediaServerAPIKey: &msKey,
-	})
+	}
+	if playBase := s.effectivePlayBaseURL(); playBase != "" && !isLoopbackURL(playBase) {
+		curPub := strings.TrimSpace(s.mtt.Settings().PublicBaseURL)
+		if curPub == "" || isLoopbackURL(curPub) {
+			lanMTT := strings.TrimRight(playBase, "/") + "/mtt"
+			patch.PublicBaseURL = &lanMTT
+		}
+	}
+	_, _ = s.mtt.UpdateSettingsPatch(patch)
 }
 
 // StatusFor builds the lightweight status view for a single code.
@@ -1187,7 +1210,11 @@ func (s *Service) DeleteItem(ctx context.Context, rawCode string, deleteFiles bo
 // BootstrapFreshEmby executes full zero-touch Emby setup and auto-persists all settings into dbemby-115 + MTT.
 func (s *Service) BootstrapFreshEmby(ctx context.Context, req BootstrapRequest) (*BootstrapResult, Config, error) {
 	if strings.TrimSpace(req.MTTPublicURL) == "" {
-		req.MTTPublicURL = s.effectiveMTTBaseURL()
+		effMTT := s.effectiveMTTBaseURL()
+		if playBase := strings.TrimRight(strings.TrimSpace(req.PlayBaseURL), "/"); playBase != "" && !isLoopbackURL(playBase) && isLoopbackURL(effMTT) {
+			effMTT = playBase + "/mtt"
+		}
+		req.MTTPublicURL = effMTT
 	}
 	if strings.TrimSpace(req.WebhookURL) == "" {
 		wh := strings.TrimRight(req.MTTPublicURL, "/") + "/api/v1/webhooks/mediaserver"

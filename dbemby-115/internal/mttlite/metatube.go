@@ -143,6 +143,7 @@ type ResilienceManager struct {
 	mu            sync.RWMutex
 	mem           map[string]map[string]*cacheEntry // domain -> key -> entry
 	backoffs      map[string]time.Time              // scope -> until
+	closing       bool
 	maxEntries    int
 	imageDiskDir  string
 	maxDiskBytes  int64
@@ -153,11 +154,20 @@ type ResilienceManager struct {
 	pruneWg       sync.WaitGroup
 }
 
+// Close marks the manager as closing and waits for any in-flight background disk cache pruning to finish.
+func (rm *ResilienceManager) Close() {
+	if rm == nil {
+		return
+	}
+	rm.mu.Lock()
+	rm.closing = true
+	rm.mu.Unlock()
+	rm.pruneWg.Wait()
+}
+
 // Wait blocks until any in-flight background disk cache pruning finishes.
 func (rm *ResilienceManager) Wait() {
-	if rm != nil {
-		rm.pruneWg.Wait()
-	}
+	rm.Close()
 }
 
 func NewResilienceManager(cacheRoot string) *ResilienceManager {
@@ -425,12 +435,21 @@ func (rm *ResilienceManager) SetImageDisk(key string, data []byte) {
 
 	if rm.diskWrites.Add(1)%64 == 0 {
 		if rm.diskPruneBusy.CompareAndSwap(false, true) {
-			rm.pruneWg.Add(1)
-			go func() {
-				defer rm.pruneWg.Done()
-				defer rm.diskPruneBusy.Store(false)
-				rm.PruneDiskImages()
-			}()
+			rm.mu.RLock()
+			canSpawn := !rm.closing
+			if canSpawn {
+				rm.pruneWg.Add(1)
+			}
+			rm.mu.RUnlock()
+			if canSpawn {
+				go func() {
+					defer rm.pruneWg.Done()
+					defer rm.diskPruneBusy.Store(false)
+					rm.PruneDiskImages()
+				}()
+			} else {
+				rm.diskPruneBusy.Store(false)
+			}
 		}
 	}
 }

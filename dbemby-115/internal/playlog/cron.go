@@ -136,12 +136,18 @@ func (s *CronSchedule) Matches(t time.Time) bool {
 }
 
 // Next returns the next matching minute strictly after after (searches up to 4 years ahead).
+// Strictly advances monotonic time across DST spring-forward gaps in negative-offset timezones.
 func (s *CronSchedule) Next(after time.Time) (time.Time, bool) {
 	cur := after.Truncate(time.Minute).Add(time.Minute)
 	limit := cur.AddDate(4, 0, 0)
-	for cur.Before(limit) {
+	const maxSteps = 200000
+	for step := 0; step < maxSteps && cur.Before(limit); step++ {
 		if !s.Month[int(cur.Month())] {
-			cur = time.Date(cur.Year(), cur.Month()+1, 1, 0, 0, 0, 0, cur.Location())
+			next := time.Date(cur.Year(), cur.Month()+1, 1, 0, 0, 0, 0, cur.Location())
+			for !next.After(cur) {
+				next = next.Add(time.Hour)
+			}
+			cur = next
 			continue
 		}
 		domOK := s.DayOfMon[cur.Day()]
@@ -151,11 +157,19 @@ func (s *CronSchedule) Next(after time.Time) (time.Time, bool) {
 			dayMatch = domOK || dowOK
 		}
 		if !dayMatch {
-			cur = time.Date(cur.Year(), cur.Month(), cur.Day()+1, 0, 0, 0, 0, cur.Location())
+			next := time.Date(cur.Year(), cur.Month(), cur.Day()+1, 0, 0, 0, 0, cur.Location())
+			for !next.After(cur) {
+				next = next.Add(time.Hour)
+			}
+			cur = next
 			continue
 		}
 		if !s.Hour[cur.Hour()] {
-			cur = time.Date(cur.Year(), cur.Month(), cur.Day(), cur.Hour()+1, 0, 0, 0, cur.Location())
+			next := time.Date(cur.Year(), cur.Month(), cur.Day(), cur.Hour()+1, 0, 0, 0, cur.Location())
+			if !next.After(cur) {
+				next = cur.Truncate(time.Hour).Add(time.Hour)
+			}
+			cur = next
 			continue
 		}
 		if !s.Minute[cur.Minute()] {

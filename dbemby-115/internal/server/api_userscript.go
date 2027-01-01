@@ -71,8 +71,9 @@ func (s *Server) getUserscriptSnapshot() *userscriptSnapshot {
 	now := time.Now()
 	usCacheMu.RLock()
 	cur := usCache
+	fresh := cur != nil && now.Sub(cur.checkedAt) < 3*time.Second
 	usCacheMu.RUnlock()
-	if cur != nil && now.Sub(cur.checkedAt) < 3*time.Second {
+	if fresh {
 		return cur
 	}
 

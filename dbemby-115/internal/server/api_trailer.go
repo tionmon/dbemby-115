@@ -166,13 +166,17 @@ func (s *Server) handleTrailerTest(w http.ResponseWriter, r *http.Request) {
 	var override *trailer.NetworkConfig
 	if body.ProxyURL != nil || body.ProxyToken != nil {
 		cur := s.trailer.NetworkConfig()
-		savedHost := ""
-		if su, err := url.Parse(strings.TrimSpace(cur.ProxyURL)); err == nil {
-			savedHost = strings.ToLower(strings.TrimSpace(su.Host))
+		savedOrigin := ""
+		if su, err := url.Parse(strings.TrimSpace(cur.ProxyURL)); err == nil && su != nil && su.Scheme != "" && su.Host != "" {
+			savedOrigin = strings.ToLower(strings.TrimSpace(su.Scheme)) + "://" + strings.ToLower(strings.TrimSpace(su.Host))
 		}
 		if body.ProxyURL != nil {
 			newURL := strings.TrimSpace(*body.ProxyURL)
-			if newURL != "" {
+			if newURL == "" {
+				if body.ProxyToken == nil || strings.TrimSpace(*body.ProxyToken) == "" {
+					cur.ProxyToken = ""
+				}
+			} else {
 				nu, err := url.Parse(newURL)
 				sch := ""
 				if nu != nil {
@@ -182,10 +186,11 @@ func (s *Server) handleTrailerTest(w http.ResponseWriter, r *http.Request) {
 					writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "代理地址必须为有效的 http://、https://、socks5:// 或 socks5h:// URL"})
 					return
 				}
+				newOrigin := sch + "://" + strings.ToLower(strings.TrimSpace(nu.Host))
 				if sch == "socks5" || sch == "socks5h" {
 					cur.ProxyToken = ""
-				} else if strings.ToLower(strings.TrimSpace(nu.Host)) != savedHost && (body.ProxyToken == nil || strings.TrimSpace(*body.ProxyToken) == "") {
-					// Prevent secret exfiltration: changing proxy host without supplying a new token drops the saved token.
+				} else if newOrigin != savedOrigin && (body.ProxyToken == nil || strings.TrimSpace(*body.ProxyToken) == "") {
+					// Prevent secret exfiltration: changing proxy scheme or host without supplying a new token drops the saved token.
 					cur.ProxyToken = ""
 				}
 			}

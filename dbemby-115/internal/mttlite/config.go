@@ -929,7 +929,11 @@ func IsInternalHost(host string) bool {
 		h = stripped
 	}
 	h = strings.Trim(h, "[]")
-	if h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
+	if idx := strings.IndexByte(h, '%'); idx >= 0 {
+		h = h[:idx]
+	}
+	h = strings.TrimRight(h, ".")
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
 		return true
 	}
 	if ip := net.ParseIP(h); ip != nil {
@@ -1039,6 +1043,10 @@ func ValidatePublicMediaURL(rawURL string, allowPrivateForTest bool) (*url.URL, 
 
 func validatePublicHostName(host string) error {
 	h := strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]")))
+	if idx := strings.IndexByte(h, '%'); idx >= 0 {
+		h = h[:idx]
+	}
+	h = strings.TrimRight(h, ".")
 	if h == "" || h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") || strings.HasSuffix(h, ".localhost") {
 		return fmt.Errorf("blocked internal media host %q", host)
 	}

@@ -299,7 +299,7 @@ func (m *ConfigManager) Update(patch ConfigPatch) (Config, error) {
 		}
 	}
 	newScheme, newHost := normalizeURLOrigin(next.ServerURL)
-	hostChanged := oldHost != "" && newHost != "" && (oldScheme != newScheme || oldHost != newHost)
+	hostChanged := oldHost != "" && (newHost == "" || oldScheme != newScheme || oldHost != newHost)
 	if patch.ClearAPIKey {
 		next.APIKey = ""
 	} else if patch.APIKey != nil {

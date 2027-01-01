@@ -1302,17 +1302,27 @@ func (r *Resolver) ProxyVideo(w http.ResponseWriter, req *http.Request, rawVideo
 	}
 	defer upResp.Body.Close()
 
+	rawCT := strings.TrimSpace(upResp.Header.Get(hdrContentType))
+	mediaType := strings.ToLower(strings.TrimSpace(strings.Split(rawCT, ";")[0]))
+	switch mediaType {
+	case "text/html", "application/xhtml+xml", "image/svg+xml", "text/xml", "application/xml", "text/javascript", "application/javascript":
+		http.Error(w, "unsafe upstream content-type", http.StatusBadGateway)
+		return
+	}
+
 	for _, hdr := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
 		if v := upResp.Header.Get(hdr); v != "" {
 			w.Header().Set(hdr, v)
 		}
 	}
-	if w.Header().Get("Content-Type") == "" {
+	if w.Header().Get(hdrContentType) == "" {
 		w.Header().Set(hdrContentType, "video/mp4")
 	}
 	if w.Header().Get("Accept-Ranges") == "" {
 		w.Header().Set("Accept-Ranges", "bytes")
 	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("Cache-Control", "private, max-age=300")
 	w.WriteHeader(upResp.StatusCode)
 	if req.Method == http.MethodHead {

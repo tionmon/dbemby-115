@@ -344,15 +344,53 @@ func (c *CookieClient) AuthStatus(ctx context.Context) AuthStatus {
 		if err := c.waitRate(callCtx); err != nil {
 			return curSt, nil
 		}
-		// CRITICAL: Use CookieCheck() (my.115.com/?ct=guide&ac=status), NEVER LoginCheck() (web/1.0/check/sso)
-		// because 115's check/sso endpoint actively logs out other web/device sessions!
-		if err := cli.CookieCheck(); err != nil {
+		// CRITICAL: Use direct ApiStatusCheck (my.115.com/?ct=guide&ac=status) with explicit transport/WAF check,
+		// NEVER 115driver's CookieCheck() (which swallows TCP timeouts/5xx/WAF as ErrBadCookie) and NEVER LoginCheck() (kicks other sessions)!
+		var statusRes struct {
+			State json.RawMessage `json:"state"`
+			ErrNo int             `json:"errno"`
+			Code  int             `json:"code"`
+		}
+		resp, reqErr := cli.NewRequest().
+			SetContext(callCtx).
+			ForceContentType("application/json;charset=UTF-8").
+			SetResult(&statusRes).
+			Get(driver.ApiStatusCheck)
+		if wafErr := c.checkWAF(resp); wafErr != nil {
 			c.mu.Lock()
 			if c.authGen == gen {
-				c.lastErr = err.Error()
-				if isAuthExpiredError(err) || errors.Is(err, driver.ErrBadCookie) {
-					c.loggedIn = false
-				}
+				c.lastErr = wafErr.Error()
+			}
+			curSt.LoggedIn = c.loggedIn
+			curSt.LastError = c.lastErr
+			c.mu.Unlock()
+			return curSt, nil
+		}
+		if reqErr != nil || resp == nil || resp.StatusCode() != http.StatusOK {
+			// Transient network/5xx error: keep c.loggedIn intact so transient blips never permanently brick 115!
+			msg := "115 网络检查临时失败"
+			if reqErr != nil {
+				msg = reqErr.Error()
+			} else if resp != nil {
+				msg = fmt.Sprintf("115 状态检查 HTTP %d", resp.StatusCode())
+			}
+			c.mu.Lock()
+			if c.authGen == gen {
+				c.lastErr = msg
+			}
+			curSt.LoggedIn = c.loggedIn
+			curSt.LastError = c.lastErr
+			c.mu.Unlock()
+			return curSt, nil
+		}
+		rawState := strings.TrimSpace(string(statusRes.State))
+		stateExplicitFalse := rawState == "false" || rawState == "0" || rawState == `"0"` || rawState == `"false"`
+		authRejected := statusRes.ErrNo == 99 || statusRes.ErrNo == 990001 || statusRes.Code == 99 || statusRes.Code == 990001
+		if stateExplicitFalse || authRejected {
+			c.mu.Lock()
+			if c.authGen == gen {
+				c.lastErr = "115 登录会话已失效，请重新扫码或导入 Cookie"
+				c.loggedIn = false
 			}
 			curSt.LoggedIn = c.loggedIn
 			curSt.LastError = c.lastErr
@@ -992,13 +1030,9 @@ func (c *CookieClient) CreateFolderPath(ctx context.Context, parentID, relPath s
 			cur = cid
 			continue
 		}
-		// If cached parent folder was externally deleted on 115 (70005 / ErrNotExist), evict & rebuild cleanly once.
+		// If cached parent or ancestor folder was externally deleted on 115 (70005 / ErrNotExist), clear folder cache & rebuild cleanly once.
 		if !retriedStaleParent && cur != "0" && (errors.Is(err, driver.ErrNotExist) || strings.Contains(err.Error(), "70005") || strings.Contains(strings.ToLower(err.Error()), "not exist")) {
-			c.evictFolderIDs(cur)
-			c.deleteCachedPath("path:" + cleanRel)
-			if len(segs) > 1 {
-				c.deleteCachedPath("path:" + strings.Join(segs[:len(segs)-1], "/"))
-			}
+			c.clearFolderCache()
 			cur = strings.TrimSpace(parentID)
 			if cur == "" {
 				cur = "0"
@@ -1154,7 +1188,7 @@ func (c *CookieClient) listFilesInternal(ctx context.Context, cid string, showDi
 			}
 			out = append(out, toFileItem(*f))
 		}
-		offset = int64(result.Offset) + limit
+		offset = int64(result.Offset) + int64(len(result.Files))
 		if offset >= int64(result.Count) || len(result.Files) == 0 {
 			reachedEnd = true
 			break
@@ -2189,6 +2223,7 @@ func (c *CookieClient) MoveFiles(ctx context.Context, fileIDs []string, toCID st
 			return err
 		}
 		c.evictFolderIDs(chunk...)
+		c.unmarkEmptyDir(toCID)
 	}
 	return nil
 }
@@ -2437,6 +2472,7 @@ func (c *CookieClient) UploadFile(ctx context.Context, dirID, fileName string, d
 	if err := cli.RapidUploadOrByOSS(cleanDir, cleanName, int64(len(data)), bytes.NewReader(data)); err != nil {
 		return c.wrapAuthErrForGen(gen, err)
 	}
+	c.unmarkEmptyDir(cleanDir)
 	return nil
 }
 

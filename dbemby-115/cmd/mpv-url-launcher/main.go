@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -93,12 +94,20 @@ func parseLaunchTarget(raw string, forcePlayer string) launchTarget {
 		}
 	}
 
-	// Strict safety guard: only allow http:// or https:// media URLs (never arbitrary CLI flags!)
-	low = strings.ToLower(s)
-	if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") {
+	// Strict safety guard: only allow valid http:// or https:// media URLs without spaces/control chars.
+	// Single quotes are allowed (safe under Win32 CreateProcessW without shell) for real filenames.
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c == 0x7f || c == '"' {
+			return launchTarget{}
+		}
+	}
+	parsed, err := url.Parse(s)
+	if err != nil || parsed == nil {
 		return launchTarget{}
 	}
-	if strings.ContainsAny(s, "\r\n\t\"'") {
+	sch := strings.ToLower(parsed.Scheme)
+	if (sch != "http" && sch != "https") || parsed.Host == "" {
 		return launchTarget{}
 	}
 	return launchTarget{
@@ -207,6 +216,15 @@ func launchPotPlayer(mediaURL string, multiWindow bool) {
 	_ = cmd.Start()
 }
 
+func buildMPVArgs(mediaURL string, multiWindow bool) []string {
+	if multiWindow {
+		// Disable shared IPC pipe binding on independent multi-window instances so windows never conflict!
+		return []string{"--ytdl=no", "--load-unsafe-playlists=no", "--input-ipc-server=", "--", mediaURL}
+	}
+	// Bind shared IPC pipe in reuse mode so subsequent clicks route into this running MPV window.
+	return []string{"--ytdl=no", "--load-unsafe-playlists=no", "--input-ipc-server=" + ipcPipePath, "--", mediaURL}
+}
+
 func launchMPV(mediaURL string, multiWindow bool) {
 	if !multiWindow && sendToRunningMPV(mediaURL) {
 		return
@@ -219,14 +237,7 @@ func launchMPV(mediaURL string, multiWindow bool) {
 	if _, err := os.Stat(mpvExe); err != nil {
 		return
 	}
-	var args []string
-	if multiWindow {
-		// Disable shared IPC pipe binding on independent multi-window instances so windows never conflict!
-		args = []string{"--input-ipc-server=", "--", mediaURL}
-	} else {
-		args = []string{"--", mediaURL}
-	}
-	cmd := exec.Command(mpvExe, args...)
+	cmd := exec.Command(mpvExe, buildMPVArgs(mediaURL, multiWindow)...)
 	cmd.Dir = filepath.Dir(mpvExe)
 	_ = cmd.Start()
 }

@@ -991,9 +991,12 @@ func (s *TrailerService) proxyHLSPlaylist(w http.ResponseWriter, r *http.Request
 		return err
 	}
 
-	baseURL, err := url.Parse(cand.URL)
-	if err != nil {
-		return err
+	baseURL := resp.Request.URL
+	if baseURL == nil {
+		baseURL, err = url.Parse(cand.URL)
+		if err != nil {
+			return err
+		}
 	}
 	rewritten, err := s.rewriteHLSManifest(string(raw), baseURL, cand.Referer, publicBaseURL)
 	if err != nil {
@@ -1155,7 +1158,10 @@ func (s *TrailerService) ServeSegment(w http.ResponseWriter, r *http.Request, pu
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
-		bu, _ := url.Parse(targetURL)
+		bu := resp.Request.URL
+		if bu == nil {
+			bu, _ = url.Parse(targetURL)
+		}
 		rewritten, err := s.rewriteHLSManifest(string(raw), bu, referer, publicBaseURL)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusForbidden)

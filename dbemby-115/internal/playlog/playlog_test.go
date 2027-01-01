@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+	_ "time/tzdata"
 
 	"dbemby-115/internal/media"
 )
@@ -110,5 +111,81 @@ func TestPlaylogServiceIngestPagingRetentionAndClear(t *testing.T) {
 	}
 	if svc.Stats()["total"] != 0 {
 		t.Fatalf("expected 0 records left, got %+v", svc.Stats())
+	}
+}
+
+func TestCronNext_SpringForwardDSTNoInfiniteLoop(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatalf("load America/New_York: %v", err)
+	}
+	sc, err := ParseCron5("30 2 * * *")
+	if err != nil {
+		t.Fatalf("ParseCron5: %v", err)
+	}
+	// 2026-03-08 02:00..02:59 does not exist in America/New_York (spring forward).
+	base := time.Date(2026, 3, 8, 1, 30, 0, 0, loc)
+	done := make(chan time.Time, 1)
+	go func() {
+		next, ok := sc.Next(base)
+		if !ok {
+			done <- time.Time{}
+			return
+		}
+		done <- next
+	}()
+	select {
+	case next := <-done:
+		if next.IsZero() || !next.After(base) {
+			t.Fatalf("expected valid future next time across DST gap, got %v", next)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("CronSchedule.Next hung in DST spring-forward infinite loop")
+	}
+}
+
+func TestPlaylogFutureClockClampAndStartProtection(t *testing.T) {
+	store, err := media.OpenStore(filepath.Join(t.TempDir(), "clock.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	svc := NewService(store)
+	defer svc.Close()
+
+	nowMs := time.Now().UnixMilli()
+	// Event with bogus far-future clock (+1 year) must be clamped so real subsequent events still apply.
+	if _, _, err := svc.IngestEvent(PlayEvent{
+		EventID:     "e_future",
+		SessionID:   "s1",
+		Seq:         1,
+		Event:       "close",
+		Code:        "SSIS-777",
+		PositionSec: 1800,
+		DurationSec: 5400,
+		WatchedSec:  120,
+		ClientTSMs:  nowMs + 365*24*3600*1000,
+	}); err != nil {
+		t.Fatalf("ingest future event: %v", err)
+	}
+
+	// Late start event at 1.2s (after resume timeout) must NOT overwrite 1800s saved progress.
+	if _, _, err := svc.IngestEvent(PlayEvent{
+		EventID:     "e_late_start",
+		SessionID:   "s2",
+		Seq:         1,
+		Event:       "start",
+		Code:        "SSIS-777",
+		PositionSec: 1.2,
+		DurationSec: 5400,
+		WatchedSec:  1.2,
+		ClientTSMs:  nowMs + 10*60*1000,
+	}); err != nil {
+		t.Fatalf("ingest start event: %v", err)
+	}
+	rec, ok := svc.GetResume("SSIS-777", "")
+	if !ok || rec.PositionSec != 1800 {
+		t.Fatalf("expected saved 1800s preserved against start(1.2s), got %+v", rec)
 	}
 }

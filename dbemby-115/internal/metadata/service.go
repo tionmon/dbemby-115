@@ -32,27 +32,33 @@ type Service struct {
 	trailer *trailer.Resolver
 	sf      singleflight.Group
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	ctx      context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+	asyncSem chan struct{}
 
-	mu   sync.RWMutex
-	prog RefreshProgress
+	mu     sync.RWMutex
+	closed bool
+	prog   RefreshProgress
 }
 
 // NewService creates a work metadata service backed by SQLite and FANZA/DMM GraphQL.
 func NewService(store *media.Store, tr *trailer.Resolver) *Service {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
-		store:   store,
-		trailer: tr,
-		ctx:     ctx,
-		cancel:  cancel,
+		store:    store,
+		trailer:  tr,
+		ctx:      ctx,
+		cancel:   cancel,
+		asyncSem: make(chan struct{}, 3),
 	}
 }
 
 // Close cancels background metadata crawls and waits for them to finish before SQLite closes.
 func (s *Service) Close() {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -141,9 +147,24 @@ func (s *Service) TriggerAsyncIfMissing(rawCode string) {
 	if cur, ok := s.store.GetWorkMetadata(code); ok && cur.CoverURL != "" && strings.Contains(cur.Sources, "dmm") {
 		return
 	}
+	select {
+	case s.asyncSem <- struct{}{}:
+	default:
+		return
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		<-s.asyncSem
+		return
+	}
 	s.wg.Add(1)
+	s.mu.Unlock()
 	go func() {
-		defer s.wg.Done()
+		defer func() {
+			<-s.asyncSem
+			s.wg.Done()
+		}()
 		ctx, cancel := context.WithTimeout(s.ctx, 18*time.Second)
 		defer cancel()
 		if _, err := s.FetchOne(ctx, code); err != nil {
@@ -162,7 +183,7 @@ func (s *Service) Status() RefreshProgress {
 // StartRefreshAll kicks off a bounded-concurrency background metadata crawl for all indexed library works.
 func (s *Service) StartRefreshAll(onlyMissing bool) (RefreshProgress, bool) {
 	s.mu.Lock()
-	if s.prog.Running {
+	if s.closed || s.prog.Running {
 		snap := s.prog
 		s.mu.Unlock()
 		return snap, false
@@ -209,9 +230,9 @@ func (s *Service) StartRefreshAll(onlyMissing bool) (RefreshProgress, bool) {
 		StartedAt: now,
 	}
 	snap := s.prog
+	s.wg.Add(1)
 	s.mu.Unlock()
 
-	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		sem := make(chan struct{}, 4)

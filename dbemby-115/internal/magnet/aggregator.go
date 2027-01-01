@@ -377,7 +377,7 @@ func (a *Aggregator) Search(ctx context.Context, keyword string, forceRefresh bo
 			allCached = false
 			cacheFlagMu.Unlock()
 
-			v, _, _ := a.sf.Do("mag:"+cKey, func() (any, error) {
+			sfCh := a.sf.DoChan("mag:"+cKey, func() (any, error) {
 				t0 := time.Now()
 				// Detach from first caller ctx to avoid singleflight cascade cancellation.
 				eCtx, cancel := context.WithTimeout(context.Background(), spec.Timeout)
@@ -412,7 +412,12 @@ func (a *Aggregator) Search(ctx context.Context, keyword string, forceRefresh bo
 				}
 				return res, nil
 			})
-			runs[i] = siteRun{spec: spec, res: v.(engineResult), cached: false}
+			select {
+			case <-ctx.Done():
+				runs[i] = siteRun{spec: spec, res: engineResult{err: ctx.Err()}, cached: false}
+			case sfRes := <-sfCh:
+				runs[i] = siteRun{spec: spec, res: sfRes.Val.(engineResult), cached: false}
+			}
 		}()
 	}
 	wg.Wait()

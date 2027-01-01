@@ -194,15 +194,30 @@ func (s *Server) handleJobsStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+	ch, unsub := s.queue.Subscribe()
+	if ch == nil {
+		http.Error(w, "too many stream clients", http.StatusServiceUnavailable)
+		return
+	}
+	defer unsub()
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	base := s.baseURL(r)
-	ch, unsub := s.queue.Subscribe()
-	defer unsub()
+	rc := http.NewResponseController(w)
+	writeSSE := func(payload string) error {
+		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		_, err := fmt.Fprint(w, payload)
+		if err == nil {
+			flusher.Flush()
+		}
+		_ = rc.SetWriteDeadline(time.Time{})
+		return err
+	}
 
+	base := s.baseURL(r)
 	keepalive := time.NewTicker(20 * time.Second)
 	defer keepalive.Stop()
 
@@ -213,11 +228,13 @@ func (s *Server) handleJobsStream(w http.ResponseWriter, r *http.Request) {
 		case <-s.shutdownCtx.Done():
 			return
 		case <-keepalive.C:
-			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+			if err := writeSSE(": ping\n\n"); err != nil {
 				return
 			}
-			flusher.Flush()
-		case ev := <-ch:
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
 			wire := map[string]any{"type": ev.Type, "rev": s.queue.Rev()}
 			if ev.Job != nil {
 				wire["job"] = s.decorateJob(base, ev.Job)
@@ -232,10 +249,9 @@ func (s *Server) handleJobsStream(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				continue
 			}
-			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, b); err != nil {
+			if err := writeSSE(fmt.Sprintf("event: %s\ndata: %s\n\n", ev.Type, b)); err != nil {
 				return
 			}
-			flusher.Flush()
 		}
 	}
 }

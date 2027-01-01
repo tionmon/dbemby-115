@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -15,6 +16,19 @@ import (
 	"dbemby-115/internal/media"
 	"dbemby-115/internal/push"
 )
+
+func sameHTTPOrigin(a, b string) bool {
+	ua, errA := url.Parse(strings.TrimSpace(a))
+	ub, errB := url.Parse(strings.TrimSpace(b))
+	if errA != nil || errB != nil || ua == nil || ub == nil {
+		return false
+	}
+	sa := strings.ToLower(strings.TrimSpace(ua.Scheme))
+	sb := strings.ToLower(strings.TrimSpace(ub.Scheme))
+	ha := strings.ToLower(strings.TrimSpace(ua.Host))
+	hb := strings.ToLower(strings.TrimSpace(ub.Host))
+	return sa != "" && ha != "" && sa == sb && ha == hb
+}
 
 func (s *Server) registerEmbyRoutes() {
 	if s.emby == nil {
@@ -89,8 +103,8 @@ func (s *Server) handleEmbyTest(w http.ResponseWriter, r *http.Request) {
 	}
 	apiKey := strings.TrimSpace(body.APIKey)
 	if apiKey == "" || strings.Contains(apiKey, "****") {
-		// Only reuse saved API key when testing the same server origin
-		if cur.ServerURL == "" || strings.EqualFold(strings.TrimRight(targetURL, "/"), strings.TrimRight(cur.ServerURL, "/")) {
+		// Only reuse saved API key when testing the exact same saved server origin (scheme + host).
+		if cur.ServerURL != "" && sameHTTPOrigin(targetURL, cur.ServerURL) {
 			apiKey = cur.APIKey
 		} else {
 			apiKey = ""

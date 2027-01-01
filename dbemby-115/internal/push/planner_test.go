@@ -341,4 +341,32 @@ func TestSelectFiles_VRMultiVersionAndSafetyGuards(t *testing.T) {
 			t.Fatalf("kept=%+v, want=%+v", keptMap(plan), want)
 		}
 	})
+
+	t.Run("17. Non-VR 2D 1080p main + SP bonus keeps BOTH (SP only low-res in VR batches)", func(t *testing.T) {
+		files := []drive.FileItem{
+			vfile("main", "d", "ABP-123-1080p.mp4", 5.8),
+			vfile("sp", "d", "ABP-123-SP.mp4", 2.1),
+		}
+		plan, err := push.SelectFiles(files, "ABP-123", push.DefaultMinSizeBytes)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if len(plan.Videos) != 2 || len(plan.DedupDropped) != 0 {
+			t.Fatalf("2D 1080p + SP bonus MUST both be kept, got kept=%+v dropped=%v", keptMap(plan), droppedIDs(plan))
+		}
+	})
+
+	t.Run("18. UTF-8 multi-byte uppercase expansion characters in filename never panic", func(t *testing.T) {
+		files := []drive.FileItem{
+			vfile("u1", "d", "ſıɐ_JUR-952_特典.mp4", 4.5),
+			vfile("u2", "d", "JUR-952_ſıɐ_CD2.mp4", 4.2),
+		}
+		plan, err := push.SelectFiles(files, "JUR-952", push.DefaultMinSizeBytes)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if len(plan.Videos) != 2 {
+			t.Fatalf("expected 2 videos kept without panic, got %+v", keptMap(plan))
+		}
+	})
 }

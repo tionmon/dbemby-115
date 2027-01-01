@@ -215,7 +215,7 @@ func (t *Translator) Translate(ctx context.Context, text string, override *Confi
 		cfg = sanitizeConfig(*override)
 	}
 	key := makeCacheKey(cfg.Provider, cfg.TargetLang, clean)
-	if !force {
+	if !force && override == nil {
 		if hit, ok := t.readCache(key); ok {
 			return &Result{
 				Source:     clean,
@@ -228,7 +228,35 @@ func (t *Translator) Translate(ctx context.Context, text string, override *Confi
 		}
 	}
 
-	val, err, _ := t.sf.Do(key, func() (any, error) {
+	// Test/override requests bypass shared singleflight and never write into the persistent translation cache.
+	if override != nil {
+		callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		var out string
+		var err error
+		if cfg.Provider == "openai" {
+			out, err = t.translateOpenAISingle(callCtx, clean, cfg)
+		} else {
+			out, err = t.translateGoogle(callCtx, clean, cfg.TargetLang)
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = strings.TrimSpace(out)
+		if out == "" {
+			return nil, errors.New("翻译接口返回了空结果")
+		}
+		return &Result{
+			Source:     clean,
+			Translated: out,
+			Provider:   cfg.Provider,
+			TargetLang: cfg.TargetLang,
+			Cached:     false,
+			ElapsedMs:  time.Since(started).Milliseconds(),
+		}, nil
+	}
+
+	sfCh := t.sf.DoChan(key, func() (any, error) {
 		callCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		var out string
@@ -248,6 +276,14 @@ func (t *Translator) Translate(ctx context.Context, text string, override *Confi
 		t.saveCache(key, cfg.Provider, cfg.TargetLang, clean, out)
 		return out, nil
 	})
+	var val any
+	var err error
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case sfRes := <-sfCh:
+		val, err = sfRes.Val, sfRes.Err
+	}
 	if err != nil {
 		return nil, err
 	}

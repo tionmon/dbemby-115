@@ -27,8 +27,20 @@ type Config struct {
 
 // Load reads configuration from environment variables with sensible defaults.
 func Load() Config {
-	dataDir := envStr("DBEMBY_DATA_DIR", "/opt/dbemby-115/data")
-	dbPath := envStr("DBEMBY_DB_PATH", filepath.Join(dataDir, "media.db"))
+	rawDataDir := strings.TrimSpace(os.Getenv("DBEMBY_DATA_DIR"))
+	rawDBPath := strings.TrimSpace(os.Getenv("DBEMBY_DB_PATH"))
+	dataDir := rawDataDir
+	if dataDir == "" {
+		if rawDBPath != "" && rawDBPath != ":memory:" && !strings.HasPrefix(strings.ToLower(rawDBPath), "file::memory:") {
+			dataDir = filepath.Dir(rawDBPath)
+		} else {
+			dataDir = "/opt/dbemby-115/data"
+		}
+	}
+	dbPath := rawDBPath
+	if dbPath == "" {
+		dbPath = filepath.Join(dataDir, "media.db")
+	}
 	root := strings.Trim(envStr("DBEMBY_ROOT", "nsfw/dbemby"), "/")
 	if root == "" {
 		root = "nsfw/dbemby"

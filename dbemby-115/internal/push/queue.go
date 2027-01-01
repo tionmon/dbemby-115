@@ -83,18 +83,20 @@ type Queue struct {
 	suspendAfter time.Duration
 	suspendPoll  time.Duration
 
-	mu           sync.RWMutex
-	jobs         []*Job
-	rev          uint64
-	notifyCh     chan struct{}
-	prepared     map[string]preparedFolder
-	prepSF       singleflight.Group
-	wakeupCh     chan struct{}
-	subMu        sync.RWMutex
-	subscribers  map[chan Event]struct{}
-	onPlayReady  func(job *Job, items []media.Item)
-	persistMu    sync.Mutex
-	persistedRev map[string]uint64
+	mu               sync.RWMutex
+	jobs             []*Job
+	rev              uint64
+	notifyCh         chan struct{}
+	prepared         map[string]preparedFolder
+	prepSF           singleflight.Group
+	wakeupCh         chan struct{}
+	subMu            sync.RWMutex
+	subscribers      map[chan Event]struct{}
+	onPlayReady      func(job *Job, items []media.Item)
+	persistMu        sync.Mutex
+	persistedRev     map[string]uint64
+	deletedPersisted map[string]struct{}
+	pollMu           sync.Mutex
 
 	stopOnce sync.Once
 	cancel   context.CancelFunc
@@ -110,19 +112,20 @@ func NewQueue(client drive.DriveClient, store *media.Store, resolver *media.Reso
 		suspendPoll = 20 * time.Second
 	}
 	q := &Queue{
-		client:       client,
-		store:        store,
-		resolver:     resolver,
-		defaultRoot:  strings.Trim(defaultRoot, "/"),
-		defaultMinMB: defaultMinMB,
-		suspendAfter: suspendAfter,
-		suspendPoll:  suspendPoll,
-		rev:          1,
-		notifyCh:     make(chan struct{}),
-		prepared:     make(map[string]preparedFolder),
-		wakeupCh:     make(chan struct{}, 1),
-		subscribers:  make(map[chan Event]struct{}),
-		persistedRev: make(map[string]uint64),
+		client:           client,
+		store:            store,
+		resolver:         resolver,
+		defaultRoot:      strings.Trim(defaultRoot, "/"),
+		defaultMinMB:     defaultMinMB,
+		suspendAfter:     suspendAfter,
+		suspendPoll:      suspendPoll,
+		rev:              1,
+		notifyCh:         make(chan struct{}),
+		prepared:         make(map[string]preparedFolder),
+		wakeupCh:         make(chan struct{}, 1),
+		subscribers:      make(map[chan Event]struct{}),
+		persistedRev:     make(map[string]uint64),
+		deletedPersisted: make(map[string]struct{}),
 	}
 	q.restoreFromDB()
 	return q
@@ -182,6 +185,23 @@ func (q *Queue) snapshotJobsLocked() []*Job {
 	return out
 }
 
+func (q *Queue) hasActiveJobLocked(canon string) bool {
+	for _, j := range q.jobs {
+		if (j.Status == "queued" || j.Status == "running" || j.Status == "suspended") && media.CanonicalCodeKey(j.Code) == canon {
+			return true
+		}
+	}
+	return false
+}
+
+func (q *Queue) invalidatePreparedLocked(root, code string) {
+	cleanRoot := strings.Trim(strings.TrimSpace(root), "/")
+	if cleanRoot == "" {
+		cleanRoot = q.defaultRoot
+	}
+	delete(q.prepared, cleanRoot+"|"+media.CanonicalCodeKey(code))
+}
+
 // PrepareFolder pre-creates the target archive folder on 115 in parallel with the browser fetching magnet HTML,
 // caching the result for 60s so the immediate Enqueue + RunPush skips CreateFolderPath & ListFiles in 0ms.
 func (q *Queue) PrepareFolder(ctx context.Context, rawCode, root string) (string, int, error) {
@@ -190,14 +210,18 @@ func (q *Queue) PrepareFolder(ctx context.Context, rawCode, root string) (string
 		return "", 0, fmt.Errorf("无效番号: %q", rawCode)
 	}
 	cleanRoot := strings.Trim(strings.TrimSpace(root), "/")
+	canon := media.CanonicalCodeKey(code)
 	q.mu.RLock()
 	if cleanRoot == "" {
 		cleanRoot = q.defaultRoot
 	}
-	key := cleanRoot + "|" + media.CanonicalCodeKey(code)
-	if cached, ok := q.prepared[key]; ok && time.Since(cached.createdAt) <= preparedFolderTTL {
-		q.mu.RUnlock()
-		return cached.targetCID, len(cached.preExisting), nil
+	key := cleanRoot + "|" + canon
+	hasActive := q.hasActiveJobLocked(canon)
+	if !hasActive {
+		if cached, ok := q.prepared[key]; ok && time.Since(cached.createdAt) <= preparedFolderTTL {
+			q.mu.RUnlock()
+			return cached.targetCID, len(cached.preExisting), nil
+		}
 	}
 	q.mu.RUnlock()
 
@@ -231,17 +255,21 @@ func (q *Queue) PrepareFolder(ctx context.Context, rawCode, root string) (string
 				delete(q.prepared, k)
 			}
 		}
-		if len(q.prepared) >= 128 {
-			evict := len(q.prepared) - 100
-			for k := range q.prepared {
-				delete(q.prepared, k)
-				evict--
-				if evict <= 0 {
-					break
+		// Never cache preExisting while the same work has an active job in flight,
+		// otherwise newly landing files could poison preExisting on a retry.
+		if !q.hasActiveJobLocked(canon) {
+			if len(q.prepared) >= 128 {
+				evict := len(q.prepared) - 100
+				for k := range q.prepared {
+					delete(q.prepared, k)
+					evict--
+					if evict <= 0 {
+						break
+					}
 				}
 			}
+			q.prepared[key] = pf
 		}
-		q.prepared[key] = pf
 		q.mu.Unlock()
 		return pf, nil
 	})
@@ -419,12 +447,9 @@ func (q *Queue) pruneOldDoneLocked() []string {
 	return removedIDs
 }
 
-func (q *Queue) persistJobSnap(snap *Job) {
-	q.persistJobOrdered(snap, 0)
-}
-
 // persistJobOrdered writes a job snapshot to SQLite completely outside q.mu while enforcing
-// monotonic per-job revision ordering so concurrent off-lock saves can never regress newer state.
+// monotonic per-job revision ordering so concurrent off-lock saves can never regress newer state
+// or resurrect a deleted/pruned job.
 func (q *Queue) persistJobOrdered(snap *Job, seq uint64) {
 	if q.store == nil || snap == nil || snap.ID == "" {
 		return
@@ -434,6 +459,10 @@ func (q *Queue) persistJobOrdered(snap *Job, seq uint64) {
 		return
 	}
 	q.persistMu.Lock()
+	if _, deleted := q.deletedPersisted[snap.ID]; deleted {
+		q.persistMu.Unlock()
+		return
+	}
 	if seq > 0 && seq <= q.persistedRev[snap.ID] {
 		q.persistMu.Unlock()
 		return
@@ -449,6 +478,10 @@ func (q *Queue) deletePersistedJob(id string) {
 		return
 	}
 	q.persistMu.Lock()
+	if len(q.deletedPersisted) >= 512 {
+		q.deletedPersisted = make(map[string]struct{}, 64)
+	}
+	q.deletedPersisted[id] = struct{}{}
 	delete(q.persistedRev, id)
 	if q.store != nil {
 		_ = q.store.DeletePushJob(id)
@@ -463,13 +496,27 @@ func (q *Queue) persistJobLocked(j *Job) {
 	q.persistJobOrdered(cloneJob(j), q.rev)
 }
 
+const maxQueueSSESubscribers = 64
+
 // Subscribe registers an SSE subscriber channel and returns an unsubscribe closure.
+// Returns (nil, noop) when the active subscriber cap is reached.
 func (q *Queue) Subscribe() (<-chan Event, func()) {
+	q.subMu.Lock()
+	if len(q.subscribers) >= maxQueueSSESubscribers {
+		q.subMu.Unlock()
+		return nil, func() {}
+	}
 	ch := make(chan Event, 32)
 	// Push immediate snapshot BEFORE registering in q.subscribers so it can never deadlock or arrive out-of-order.
+	q.subMu.Unlock()
+
 	ch <- Event{Type: "snapshot", Jobs: q.ListJobs()}
 
 	q.subMu.Lock()
+	if len(q.subscribers) >= maxQueueSSESubscribers {
+		q.subMu.Unlock()
+		return nil, func() {}
+	}
 	q.subscribers[ch] = struct{}{}
 	q.subMu.Unlock()
 
@@ -963,14 +1010,40 @@ func (q *Queue) workerLoop(ctx context.Context) {
 				continue
 			}
 		}
-		q.executeJob(ctx, job)
+		q.executeJobSafe(ctx, job)
 	}
+}
+
+func (q *Queue) executeJobSafe(ctx context.Context, job *Job) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("PUSH %s | PANIC RECOVERED: %v", job.Code, r)
+			q.mu.Lock()
+			q.invalidatePreparedLocked(job.Root, job.Code)
+			if job.Status == "running" {
+				job.Status = "error"
+				job.ErrorMessage = fmt.Sprintf("内部异常：%v", r)
+				job.Logs = append(job.Logs, "错误："+job.ErrorMessage)
+				job.LatestLine = "错误：" + job.ErrorMessage
+				q.bumpRevLocked()
+				snap := cloneJob(job)
+				rev := q.rev
+				q.mu.Unlock()
+				q.persistJobOrdered(snap, rev)
+				q.broadcast(Event{Type: "job_update", Job: snap})
+				return
+			}
+			q.mu.Unlock()
+		}
+	}()
+	q.executeJob(ctx, job)
 }
 
 func (q *Queue) pickNextQueued() *Job {
 	q.mu.Lock()
 	var chosen *Job
 	var snap *Job
+	var rev uint64
 	for _, j := range q.jobs {
 		if j.Status == "queued" && !j.EmbyOnly {
 			j.Status = "running"
@@ -980,12 +1053,13 @@ func (q *Queue) pickNextQueued() *Job {
 			q.bumpRevLocked()
 			chosen = j
 			snap = cloneJob(j)
+			rev = q.rev
 			break
 		}
 	}
 	q.mu.Unlock()
 	if snap != nil {
-		q.persistJobSnap(snap)
+		q.persistJobOrdered(snap, rev)
 		q.broadcast(Event{Type: "job_update", Job: snap})
 	}
 	return chosen
@@ -1007,15 +1081,14 @@ func (q *Queue) appendLog(job *Job, line string) {
 	prunedIDs := q.pruneOldDoneLocked()
 	q.bumpRevLocked()
 	snap := cloneJob(job)
+	rev := q.rev
 	shouldPersist := job.Progress != prevProg || len(job.Logs) <= 2 || strings.Contains(clean, "完成") || strings.Contains(clean, "错误") || strings.Contains(clean, "挂起")
 	q.mu.Unlock()
 	if shouldPersist {
-		q.persistJobSnap(snap)
+		q.persistJobOrdered(snap, rev)
 	}
 	for _, pid := range prunedIDs {
-		if q.store != nil {
-			_ = q.store.DeletePushJob(pid)
-		}
+		q.deletePersistedJob(pid)
 		q.broadcast(Event{Type: "job_deleted", ID: pid})
 	}
 	q.broadcast(Event{Type: "job_update", Job: snap})
@@ -1148,6 +1221,7 @@ func (q *Queue) executeJob(ctx context.Context, job *Job) {
 		}
 		log.Printf("PUSH %s | ERR (%dms): %v", job.Code, time.Since(execStart).Milliseconds(), err)
 		q.mu.Lock()
+		q.invalidatePreparedLocked(job.Root, job.Code)
 		job.Status = "error"
 		job.ErrorMessage = err.Error()
 		job.Logs = append(job.Logs, "错误："+err.Error())
@@ -1164,6 +1238,7 @@ func (q *Queue) executeJob(ctx context.Context, job *Job) {
 	if res.Suspended {
 		log.Printf("PUSH %s | SUSPENDED (%dms)", job.Code, time.Since(execStart).Milliseconds())
 		q.mu.Lock()
+		q.invalidatePreparedLocked(job.Root, job.Code)
 		job.Status = "suspended"
 		job.AutoPlay = false // Slow downloads never hijack PotPlayer later!
 		job.SuspendedAt = time.Now().UnixMilli()
@@ -1198,6 +1273,7 @@ func (q *Queue) executeJob(ctx context.Context, job *Job) {
 
 	log.Printf("PUSH %s | DONE (%dms, prepared=%v)", job.Code, time.Since(execStart).Milliseconds(), preparedCID != "")
 	q.mu.Lock()
+	q.invalidatePreparedLocked(job.Root, job.Code)
 	job.Status = "done"
 	job.Progress = 100
 	job.FinishedAt = time.Now().UnixMilli()
@@ -1255,8 +1331,11 @@ func (q *Queue) jobStillSuspendedLocked(target *Job, expectCP *Checkpoint) bool 
 	return false
 }
 
-// PollSuspendedOnce checks all suspended jobs using a single ListOfflineTasks(1) call.
+// PollSuspendedOnce checks all suspended jobs using paginated ListOfflineTasks calls (up to 5 pages).
 func (q *Queue) PollSuspendedOnce(ctx context.Context) (int, error) {
+	q.pollMu.Lock()
+	defer q.pollMu.Unlock()
+
 	q.mu.RLock()
 	var suspended []*Job
 	for _, j := range q.jobs {
@@ -1273,8 +1352,15 @@ func (q *Queue) PollSuspendedOnce(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	allTasks := res.Tasks
-	checkedPage2 := false
+	allTasks := append([]drive.OfflineTask(nil), res.Tasks...)
+	loadedPages := 1
+	maxPages := int(res.PageCount)
+	if maxPages > 5 {
+		maxPages = 5
+	}
+	if maxPages < 2 && len(res.Tasks) >= 20 {
+		maxPages = 2
+	}
 	resumedCount := 0
 
 	for _, job := range suspended {
@@ -1297,12 +1383,15 @@ func (q *Queue) PollSuspendedOnce(ctx context.Context) (int, error) {
 		q.mu.RUnlock()
 
 		task := FindOfflineTask(allTasks, targetHash, targetCID, magnet)
-		if task == nil && !checkedPage2 && len(res.Tasks) >= 20 {
-			checkedPage2 = true
-			if res2, err2 := q.client.ListOfflineTasks(ctx, 2); err2 == nil {
-				allTasks = append(allTasks, res2.Tasks...)
-				task = FindOfflineTask(allTasks, targetHash, targetCID, magnet)
+		for task == nil && loadedPages < maxPages {
+			nextPage := loadedPages + 1
+			resNext, errNext := q.client.ListOfflineTasks(ctx, nextPage)
+			loadedPages = nextPage
+			if errNext != nil || len(resNext.Tasks) == 0 {
+				break
 			}
+			allTasks = append(allTasks, resNext.Tasks...)
+			task = FindOfflineTask(allTasks, targetHash, targetCID, magnet)
 		}
 
 		if task != nil {

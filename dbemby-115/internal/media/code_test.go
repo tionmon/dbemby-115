@@ -10,10 +10,13 @@ import (
 func TestExtractCode_StripsAdDomainsAndDetectsAllVR(t *testing.T) {
 	// Audit #4: domain prefix stripping matches userscript
 	cases := map[string]string{
-		"avfan10.com@juvr00221.part1.mp4":      "JUVR-00221",
-		"[44x.me]ABP-368.mp4":                  "ABP-368",
+		"avfan10.com@juvr00221.part1.mp4":        "JUVR-00221",
+		"[44x.me]ABP-368.mp4":                    "ABP-368",
 		"woshimo12@www.SexInSex.net@ANX-011.mp4": "ANX-011",
-		"https.site.com_JUR-963.mkv":           "JUR-963",
+		"https.site.com_JUR-963.mkv":             "JUR-963",
+		"1PON-010123-001.mp4":                    "1PON-010123-001",
+		"CARIB-010123-001.mp4":                   "CARIB-010123-001",
+		"10MUSUME-010123-01.mp4":                 "10MUSUME-010123-01",
 	}
 	for raw, want := range cases {
 		if got := media.ExtractCode(raw); got != want {
@@ -27,10 +30,16 @@ func TestExtractCode_StripsAdDomainsAndDetectsAllVR(t *testing.T) {
 			t.Fatalf("DetectIsVR(%q) should be true", vr)
 		}
 	}
+	if !media.DetectIsVR("SSIS-001", "SSIS-001_180_LR.mp4") {
+		t.Fatal("DetectIsVR(SSIS-001_180_LR.mp4) should be true")
+	}
 	for _, flat := range []string{"JUR-963", "MIDV-777", "JUMS-198", "STARS-804"} {
 		if media.DetectIsVR(flat, flat+".mp4") {
 			t.Fatalf("DetectIsVR(%q) should be false", flat)
 		}
+	}
+	if media.DetectIsVR("SSIS-001", "SSIS-001_180_min.mp4") {
+		t.Fatal("DetectIsVR(SSIS-001_180_min.mp4) must NOT false-positive as VR")
 	}
 }
 
@@ -80,5 +89,20 @@ func TestStore_IncrementalMemoryUpdateAndWALCheckpoint(t *testing.T) {
 	}
 	if err := st.CheckpointWAL(); err != nil {
 		t.Fatalf("CheckpointWAL failed: %v", err)
+	}
+
+	// PruneUnderPrefixBefore must protect recently pushed items (UpdatedAt >= cutoffSec)
+	savedNew, err := st.UpsertItems([]media.Item{
+		{PickCode: "pc_fresh", Code: "MIDV-900", FileName: "MIDV-900.mp4", WebDAVPath: "/nsfw/dbemby/M/MIDV-900/MIDV-900.mp4", FileSize: 3000},
+	})
+	if err != nil || len(savedNew) != 1 {
+		t.Fatalf("seed pc_fresh failed: %v", err)
+	}
+	pruned, err := st.PruneUnderPrefixBefore("/nsfw/dbemby", map[string]struct{}{}, savedNew[0].UpdatedAt-1)
+	if err != nil {
+		t.Fatalf("PruneUnderPrefixBefore: %v", err)
+	}
+	if pruned != 0 || len(st.LookupByCode("MIDV-900")) != 1 {
+		t.Fatalf("expected fresh item protected from concurrent sync prune, pruned=%d", pruned)
 	}
 }

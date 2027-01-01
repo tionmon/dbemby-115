@@ -187,6 +187,24 @@ func TestModuleEndToEndGatewaySubpathExternalAuthAndIsolation(t *testing.T) {
 		t.Fatalf("expected SQLite cache to keep upstream translate calls at 1, got %d", mockMT.TranslateCount())
 	}
 
+	// Unauthenticated cross-origin browser request or paid engine override on /v1/translate MUST be rejected (401)
+	csrfTrReq := httptest.NewRequest(http.MethodGet, "/v1/translate?q=test&engine=googlefree", nil)
+	csrfTrReq.RemoteAddr = "127.0.0.1:12345"
+	csrfTrReq.Header.Set("Origin", "https://evil.example")
+	csrfTrRec := httptest.NewRecorder()
+	gw.ServeHTTP(csrfTrRec, csrfTrReq)
+	if csrfTrRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on cross-origin unauth translate, got %d", csrfTrRec.Code)
+	}
+
+	paidTrReq := httptest.NewRequest(http.MethodGet, "/v1/translate?q=test&engine=openai", nil)
+	paidTrReq.RemoteAddr = "127.0.0.1:12345"
+	paidTrRec := httptest.NewRecorder()
+	gw.ServeHTTP(paidTrRec, paidTrReq)
+	if paidTrRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauth paid engine override, got %d", paidTrRec.Code)
+	}
+
 	// Public IP without auth rejected on gateway search (401)
 	pubReq := httptest.NewRequest(http.MethodGet, "/v1/movies/search?q=SSIS-001", nil)
 	pubReq.RemoteAddr = "8.8.8.8:44321"
@@ -413,8 +431,13 @@ func TestStandaloneAuthFlowEnvAndPrune(t *testing.T) {
 	if boot.ListenAddr != ":9310" || !IsWebUIDisabled(boot.WebUIListenAddr) || boot.PublicBaseURL != "http://mtt.local:9310" {
 		t.Fatalf("unexpected bootstrap: %+v", boot)
 	}
-	if !IsInternalHost("metatube") || !IsInternalHost("192.168.1.10:8096") || IsInternalHost("www.dmm.co.jp") {
+	if !IsInternalHost("metatube") || !IsInternalHost("192.168.1.10:8096") || !IsInternalHost("localhost.") || !IsInternalHost("emby.") || !IsInternalHost("[fe80::1%eth0]:8096") || IsInternalHost("www.dmm.co.jp") {
 		t.Fatal("IsInternalHost check failed")
+	}
+	for _, badURL := range []string{"http://localhost./secret", "http://emby./emby", "http://foo.local./x", "http://[fe80::1%25eth0]/x"} {
+		if _, err := ValidatePublicMediaURL(badURL, false); err == nil {
+			t.Fatalf("expected SSRF host %q to be blocked", badURL)
+		}
 	}
 
 	mod, err := New(Options{Bootstrap: boot, DevMockMetaTube: true, DisableMaintenance: true})

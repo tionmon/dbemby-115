@@ -306,12 +306,17 @@ func (m *SettingsManager) OnChange(fn func(RuntimeSettings)) {
 	m.mu.Unlock()
 }
 
-func urlHostOf(raw string) string {
+func urlOriginOf(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
+	if err != nil || u == nil {
 		return ""
 	}
-	return strings.ToLower(strings.TrimSpace(u.Host))
+	sch := strings.ToLower(strings.TrimSpace(u.Scheme))
+	host := strings.ToLower(strings.TrimSpace(u.Host))
+	if sch == "" || host == "" {
+		return ""
+	}
+	return sch + "://" + host
 }
 
 // Update applies a partial patch, persists it to SQLite, and notifies all listeners.
@@ -333,8 +338,8 @@ func (m *SettingsManager) Update(patch RuntimeSettingsPatch) (RuntimeSettings, e
 	}
 	if patch.TrailerProxyURL != nil {
 		newURL := strings.TrimSpace(*patch.TrailerProxyURL)
-		// Prevent secret exfiltration: changing proxy host without supplying a new token clears the old token.
-		if urlHostOf(newURL) != urlHostOf(prev.TrailerProxyURL) && (patch.TrailerProxyToken == nil || strings.TrimSpace(*patch.TrailerProxyToken) == "") {
+		// Prevent secret exfiltration: changing or clearing proxy origin without supplying a new token clears the old token.
+		if (newURL == "" || urlOriginOf(newURL) != urlOriginOf(prev.TrailerProxyURL)) && (patch.TrailerProxyToken == nil || strings.TrimSpace(*patch.TrailerProxyToken) == "") {
 			next.TrailerProxyToken = ""
 		}
 		if low := strings.ToLower(newURL); strings.HasPrefix(low, "socks5://") || strings.HasPrefix(low, "socks5h://") {
@@ -373,7 +378,7 @@ func (m *SettingsManager) Update(patch RuntimeSettingsPatch) (RuntimeSettings, e
 	}
 	if patch.OpenAIBaseURL != nil {
 		newBase := strings.TrimSpace(*patch.OpenAIBaseURL)
-		if urlHostOf(newBase) != urlHostOf(prev.OpenAIBaseURL) && (patch.OpenAIAPIKey == nil || strings.TrimSpace(*patch.OpenAIAPIKey) == "") {
+		if (newBase == "" || urlOriginOf(newBase) != urlOriginOf(prev.OpenAIBaseURL)) && (patch.OpenAIAPIKey == nil || strings.TrimSpace(*patch.OpenAIAPIKey) == "") {
 			next.OpenAIAPIKey = ""
 		}
 		next.OpenAIBaseURL = newBase

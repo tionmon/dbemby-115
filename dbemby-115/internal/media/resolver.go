@@ -568,7 +568,12 @@ func SyncLibrary(ctx context.Context, store *Store, client drive.DriveClient, ro
 	}
 	pruned := 0
 	if prune {
-		pruned, err = store.PruneUnderPrefix("/"+cleanRoot, validPCs)
+		// Protect any items pushed concurrently after this sync began (1s buffer for unix-second granularity).
+		syncCutoff := started.Unix() - 1
+		if syncCutoff < 0 {
+			syncCutoff = 0
+		}
+		pruned, err = store.PruneUnderPrefixBefore("/"+cleanRoot, validPCs, syncCutoff)
 		if err != nil {
 			return nil, err
 		}

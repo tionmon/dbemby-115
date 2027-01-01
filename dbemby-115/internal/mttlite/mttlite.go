@@ -353,7 +353,7 @@ func (m *Module) Close() error {
 			m.trailers.CloseIdleConnections()
 		}
 		if m.resilience != nil {
-			m.resilience.Wait()
+			m.resilience.Close()
 		}
 		if m.mockMT != nil {
 			m.mockMT.Close()

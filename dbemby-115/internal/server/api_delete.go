@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"dbemby-115/internal/emby"
 	"dbemby-115/internal/media"
 )
 
@@ -68,10 +69,15 @@ func (s *Server) handleWorkDelete(w http.ResponseWriter, r *http.Request) {
 	var targetItems []media.Item
 	if pickCode != "" {
 		if it, ok := s.store.GetByPickCode(pickCode); ok {
-			targetItems = []media.Item{it}
-			if code == "" {
-				code = it.Code
+			if code != "" && media.CanonicalCodeKey(code) != media.CanonicalCodeKey(it.Code) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{
+					"ok":    false,
+					"error": fmt.Sprintf("pickCode 属于 %s，与请求番号 %s 不一致，已拒绝删除", it.Code, code),
+				})
+				return
 			}
+			targetItems = []media.Item{it}
+			code = it.Code
 		}
 	} else if code != "" {
 		targetItems = s.store.LookupByCode(code)
@@ -183,7 +189,7 @@ func (s *Server) handleWorkDelete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Step 3: Delete Emby STRM + notify Emby Server (when deleteEmby requested and removing whole work or no remaining parts)
+	// Step 3: Delete Emby STRM + notify Emby Server (or rewrite remaining STRMs if a single part of multi-part work was deleted)
 	deletedEmby := false
 	removedEmbyFiles := false
 	notifiedEmby := false
@@ -199,7 +205,47 @@ func (s *Server) handleWorkDelete(w http.ResponseWriter, r *http.Request) {
 				removedEmbyFiles = rmFiles
 				notifiedEmby = notified
 			}
+		} else if len(remaining) > 0 {
+			cfg := s.emby.Config()
+			playBase := strings.TrimRight(strings.TrimSpace(cfg.PlayBaseURL), "/")
+			if playBase == "" {
+				playBase = s.baseURL(r)
+			}
+			if cfg.StrmLocalDir != "" {
+				if _, written, wErr := emby.WriteSTRMFiles(cfg.StrmLocalDir, code, remaining, playBase); wErr == nil && len(written) > 0 {
+					embyDir := emby.EmbyWorkDir(cfg.StrmEmbyPath, code)
+					_ = s.emby.Store().Upsert(emby.ItemRecord{
+						Code:      code,
+						StrmDir:   embyDir,
+						StrmFiles: written,
+						Status:    "ready",
+					})
+					if cfg.IsReady() {
+						paths := make([]string, 0, len(written)+1)
+						paths = append(paths, embyDir)
+						for _, fn := range written {
+							paths = append(paths, path.Join(embyDir, fn))
+						}
+						nCtx, nCancel := context.WithTimeout(r.Context(), 8*time.Second)
+						if s.emby.Client().NotifyPathUpdated(nCtx, cfg.ServerURL, cfg.APIKey, paths) == nil {
+							notifiedEmby = true
+						}
+						nCancel()
+					}
+					removedEmbyFiles = true
+				}
+			}
 		}
+	}
+
+	if embyErrMsg != "" && !body.DeleteLocal && !body.Delete115 {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"ok":        false,
+			"code":      code,
+			"embyError": embyErrMsg,
+			"error":     "Emby 移除失败：" + embyErrMsg,
+		})
+		return
 	}
 
 	parts := make([]string, 0, 4)

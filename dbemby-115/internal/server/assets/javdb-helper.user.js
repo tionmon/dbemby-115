@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavDB 助手（预告 / VR / 短评 / 115 / Emby）
 // @namespace    https://github.com/tionmon/dbemby
-// @version      1.8.5
+// @version      1.8.6
 // @description  JavDB 作品页与列表页增强：Emby 一键并发预刮削与 STRM 极速入库、详情页自动预热、全屏沉浸海报墙、自定义列表卡片与过滤、外挂字幕 115 直传、演员百科与跨设备收藏屏蔽、4 站稳定磁力聚合、预告片/VR、标题翻译与 302 极速起播。
 // @author       tionmon
 // @match        https://javdb.com/*
@@ -7071,6 +7071,17 @@
     writeAutoLaunchStore(map);
   }
 
+  function cancelAutoPlayIntent(jobId) {
+    if (!jobId) return;
+    const id = String(jobId);
+    const map = readAutoLaunchStore();
+    const entry = map[id];
+    if (entry && !entry.launched && !entry.canceled) {
+      entry.canceled = true;
+      writeAutoLaunchStore(map);
+    }
+  }
+
   function cancelAllAutoPlayIntents(exceptCode = "") {
     const map = readAutoLaunchStore();
     let changed = false;
@@ -7656,6 +7667,7 @@
     if (job.status === "running") return;
     clearJobFadeTimer(job);
     if (job.id) {
+      cancelAutoPlayIntent(job.id);
       dismissedServerJobIds.add(String(job.id));
       if (!skipServerDelete && !String(job.id).startsWith("pending_")) {
         const liveCfg = getConfig();
@@ -7795,13 +7807,9 @@
   function applyServerJobIntoTray(baseUrl, serverJob, { allowCreate = true } = {}) {
     if (!serverJob || !serverJob.id || !serverJob.code) return null;
     const id = String(serverJob.id);
-    if (dismissedServerJobIds.has(id)) return null;
 
-    const now = Date.now();
-    const finishedAt = Number(serverJob.finishedAt || 0);
-    let job = pushJobs.find((j) => String(j.id) === id);
-
-    // ALWAYS refresh playIndexCache even for jobs finished > 18s ago so returning list tabs reflect in-library status immediately!
+    // ALWAYS refresh playIndexCache & embyStatusCache (even if user dismissed the job card)
+    // so returning list tabs reflect in-library/Emby status immediately!
     const playRec = buildPlayRecordFromServerJob(serverJob);
     if (playRec && serverJob.code) {
       setPlayIndexCache(serverJob.code, playRec);
@@ -7814,6 +7822,14 @@
         embyUrl: serverJob.embyUrl || "",
       });
     }
+    if (serverJob.status === "error" || serverJob.status === "suspended") {
+      cancelAutoPlayIntent(id);
+    }
+    if (dismissedServerJobIds.has(id)) return null;
+
+    const now = Date.now();
+    const finishedAt = Number(serverJob.finishedAt || 0);
+    let job = pushJobs.find((j) => String(j.id) === id);
 
     // Don't resurrect old completed jobs from earlier sessions on page load.
     if (!job && serverJob.status === "done" && finishedAt > 0 && now - finishedAt >= PUSH_DONE_FADE_MS) {
@@ -7872,7 +7888,7 @@
       syncJobLogsDom(job);
       updateJobCardVisual(job);
       renderJobActions(job);
-      if (job.status === "done") scheduleJobFade(job);
+      if (job.status === "done" && !isEmbySyncPending(job)) scheduleJobFade(job);
     } else {
       const prevStatus = job.status;
       const prevLogLen = job.logs.length;
@@ -7970,6 +7986,7 @@
       if (!existing.serverManaged || existing.submittingToServer) continue;
       if (String(existing.id).startsWith("pending_")) continue;
       if (!presentIds.has(String(existing.id))) {
+        cancelAutoPlayIntent(existing.id);
         clearJobFadeTimer(existing);
         const idx = pushJobs.indexOf(existing);
         if (idx >= 0) pushJobs.splice(idx, 1);
@@ -9044,7 +9061,10 @@
     const freshEmby = getCachedEmbyStatus(targetCode);
     if (!forceRescrape && freshEmby && freshEmby.inEmby && freshEmby.embyUrl) {
       if (isSafeHttpOrRelativeUrl(freshEmby.embyUrl, { allowRelative: false })) {
-        window.open(freshEmby.embyUrl, "_blank", "noopener,noreferrer");
+        const win = window.open(freshEmby.embyUrl, "_blank", "noopener,noreferrer");
+        if (!win) {
+          showToast(`${targetCode} 已在 Emby 库中，浏览器拦截了弹窗，请再点一次 Emby 按钮直接打开`);
+        }
         return;
       }
     }
