@@ -96,7 +96,7 @@ func parseEnvBool(key string) bool {
 	}
 }
 
-func initMTTLite(cfg config.Config, store *media.Store, apiToken string) (*mttlite.Module, string) {
+func initMTTLite(cfg config.Config, store *media.Store, tokenGetter func() string) (*mttlite.Module, string) {
 	boot := mttlite.DefaultBootstrap()
 
 	if v := strings.TrimSpace(cfg.MTTListen); v != "" {
@@ -169,20 +169,27 @@ func initMTTLite(cfg config.Config, store *media.Store, apiToken string) (*mttli
 		}
 	}
 
-	if apiToken == "" {
+	initialToken := ""
+	if tokenGetter != nil {
+		initialToken = strings.TrimSpace(tokenGetter())
+	} else {
 		boot.AuthDisabled = true
 	}
 
 	var extraSecrets []string
-	if apiToken != "" {
-		extraSecrets = append(extraSecrets, apiToken)
+	if initialToken != "" {
+		extraSecrets = append(extraSecrets, initialToken)
 	}
 
 	opts := mttlite.Options{
 		Bootstrap:          boot,
 		ExtraRedactSecrets: extraSecrets,
 		ExternalAuth: func(r *http.Request) bool {
-			if apiToken == "" {
+			if tokenGetter == nil {
+				return true
+			}
+			curToken := strings.TrimSpace(tokenGetter())
+			if curToken == "" {
 				return true
 			}
 			candidates := []string{
@@ -191,7 +198,7 @@ func initMTTLite(cfg config.Config, store *media.Store, apiToken string) (*mttli
 				extractToken(r),
 			}
 			for _, provided := range candidates {
-				if provided != "" && subtle.ConstantTimeCompare([]byte(provided), []byte(apiToken)) == 1 {
+				if provided != "" && subtle.ConstantTimeCompare([]byte(provided), []byte(curToken)) == 1 {
 					return true
 				}
 			}

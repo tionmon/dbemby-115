@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -69,6 +70,7 @@ type Service struct {
 
 	defaultPlayBaseURL  string
 	apiToken            string
+	apiTokenProvider    func() string
 	allowPrivateForTest bool
 
 	sf         singleflight.Group
@@ -104,6 +106,7 @@ type ServiceOptions struct {
 	DefaultStrmDir     string
 	DefaultPlayBaseURL string
 	APIToken           string
+	APITokenProvider   func() string
 }
 
 func NewService(opts ServiceOptions) (*Service, error) {
@@ -130,6 +133,7 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		trailer:            opts.Trailer,
 		defaultPlayBaseURL: strings.TrimRight(strings.TrimSpace(opts.DefaultPlayBaseURL), "/"),
 		apiToken:           strings.TrimSpace(opts.APIToken),
+		apiTokenProvider:   opts.APITokenProvider,
 		prewarmMap:         make(map[string]prewarmEntry),
 		stageChans:         make(map[string]chan struct{}),
 		ingestSem:          make(chan struct{}, 4),
@@ -1112,6 +1116,29 @@ func (s *Service) SyncFromEmby(ctx context.Context) (*SyncResult, error) {
 	}, nil
 }
 
+func (s *Service) currentAPIToken() string {
+	if s.apiTokenProvider != nil {
+		return strings.TrimSpace(s.apiTokenProvider())
+	}
+	return s.apiToken
+}
+
+// SyncWebhookAPIToken updates api_key on an existing dbemby-115 Emby Webhook after a server API token hot-reload.
+func (s *Service) SyncWebhookAPIToken(ctx context.Context, newToken string) (bool, string) {
+	cfg := s.cfgMgr.Get()
+	if !cfg.IsReady() {
+		return false, ""
+	}
+	updated, err := s.client.UpdateExistingWebhookToken(ctx, cfg.ServerURL, cfg.APIKey, newToken)
+	if err != nil {
+		return false, "Emby Webhook 自动同步失败：" + err.Error()
+	}
+	if !updated {
+		return false, "Emby 侧未检测到 dbemby-115 MTT Webhook（已跳过）"
+	}
+	return true, "已自动同步更新 Emby Webhook 回调密钥"
+}
+
 // BootstrapFreshEmby executes full zero-touch Emby setup and auto-persists all settings into dbemby-115 + MTT.
 func (s *Service) BootstrapFreshEmby(ctx context.Context, req BootstrapRequest) (*BootstrapResult, Config, error) {
 	if strings.TrimSpace(req.MTTPublicURL) == "" {
@@ -1119,8 +1146,8 @@ func (s *Service) BootstrapFreshEmby(ctx context.Context, req BootstrapRequest) 
 	}
 	if strings.TrimSpace(req.WebhookURL) == "" {
 		wh := strings.TrimRight(req.MTTPublicURL, "/") + "/api/v1/webhooks/mediaserver"
-		if s.apiToken != "" {
-			wh += "?api_key=" + s.apiToken
+		if tok := s.currentAPIToken(); tok != "" {
+			wh += "?api_key=" + url.QueryEscape(tok)
 		}
 		req.WebhookURL = wh
 	}

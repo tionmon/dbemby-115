@@ -5,11 +5,13 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -35,9 +37,12 @@ import (
 	"dbemby-115/internal/translate"
 )
 
-const Version = "1.8.2"
+const Version = "1.8.3"
 
-const metaKeyAPIToken = "api_token_v1"
+const (
+	metaKeyAPIToken        = "api_token_v1"
+	metaKeyAPITokenEnvHash = "api_token_env_hash_v1"
+)
 
 type hitLogEntry struct {
 	lastAt     time.Time
@@ -61,10 +66,12 @@ type Server struct {
 	avscan     *avscan.Service
 	mttlite    *mttlite.Module
 	emby       *emby.Service
-	mttTempDir string
-	queue      *push.Queue
-	apiToken   string
-	mux        *http.ServeMux
+	mttTempDir  string
+	queue       *push.Queue
+	tokenMu     sync.RWMutex
+	apiToken    string
+	tokenSource string
+	mux         *http.ServeMux
 
 	hitLogMu    sync.Mutex
 	hitLogState map[string]hitLogEntry
@@ -74,18 +81,96 @@ type Server struct {
 	shutdownCancel context.CancelFunc
 }
 
-// New creates the HTTP server, loads persisted runtime settings + trailer DB, and ensures an API token exists unless AllowOpenAdmin is enabled.
-func New(cfg config.Config, client drive.DriveClient, store *media.Store, resolver *media.Resolver, queue *push.Queue) *Server {
-	token := strings.TrimSpace(cfg.APIToken)
-	if token == "" && !cfg.AllowOpenAdmin && store != nil {
-		token = strings.TrimSpace(store.GetMeta(metaKeyAPIToken, ""))
-		if token == "" {
-			buf := make([]byte, 24)
-			_, _ = rand.Read(buf)
-			token = "db115_" + hex.EncodeToString(buf)
-			_ = store.SetMeta(metaKeyAPIToken, token)
+func hashAPITokenEnv(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "none"
+	}
+	sum := sha256.Sum256([]byte(s))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// GenerateRandomAPIToken creates a cryptographically strong db115_* token.
+func GenerateRandomAPIToken() string {
+	buf := make([]byte, 24)
+	_, _ = rand.Read(buf)
+	return "db115_" + hex.EncodeToString(buf)
+}
+
+// ValidateAPIToken ensures a custom API token is safe for HTTP headers & URLs (4..128 visible ASCII chars).
+func ValidateAPIToken(raw string) (string, error) {
+	tok := strings.TrimSpace(raw)
+	if len(tok) < 4 {
+		return "", fmt.Errorf("Token 长度不能少于 4 个字符")
+	}
+	if len(tok) > 128 {
+		return "", fmt.Errorf("Token 长度不能超过 128 个字符")
+	}
+	for i := 0; i < len(tok); i++ {
+		b := tok[i]
+		if b < 0x21 || b > 0x7e {
+			return "", fmt.Errorf("Token 仅支持可见英文字符、数字和符号（不可含空格、换行或中文）")
 		}
 	}
+	return tok, nil
+}
+
+// MaskAPIToken returns a safe masked preview of an API token for UI display.
+func MaskAPIToken(tok string) string {
+	n := len(tok)
+	if n == 0 {
+		return ""
+	}
+	if n <= 8 {
+		return tok[:1] + strings.Repeat("•", n-1)
+	}
+	if n <= 14 {
+		return tok[:3] + "••••" + tok[n-2:]
+	}
+	return tok[:6] + "••••" + tok[n-4:]
+}
+
+func resolveInitialAPIToken(cfg config.Config, store *media.Store) (string, string) {
+	envToken := strings.TrimSpace(cfg.APIToken)
+	if store == nil {
+		if envToken != "" {
+			return envToken, "env"
+		}
+		return "", "open"
+	}
+
+	storedToken := strings.TrimSpace(store.GetMeta(metaKeyAPIToken, ""))
+	storedEnvHash := strings.TrimSpace(store.GetMeta(metaKeyAPITokenEnvHash, ""))
+	curEnvHash := hashAPITokenEnv(envToken)
+
+	// If user previously customized the token via WebUI:
+	// - Keep the customized token across restarts while DBEMBY_API_TOKEN remains unchanged.
+	// - If operator explicitly changes DBEMBY_API_TOKEN in env (e.g. emergency recovery), honor the new env token.
+	if storedEnvHash != "" && storedToken != "" {
+		if envToken == "" || storedEnvHash == curEnvHash {
+			return storedToken, "custom"
+		}
+		_ = store.SetMeta(metaKeyAPITokenEnvHash, "")
+		return envToken, "env"
+	}
+
+	if envToken != "" {
+		return envToken, "env"
+	}
+	if cfg.AllowOpenAdmin {
+		return "", "open"
+	}
+	if storedToken != "" {
+		return storedToken, "auto"
+	}
+	generated := GenerateRandomAPIToken()
+	_ = store.SetMeta(metaKeyAPIToken, generated)
+	return generated, "auto"
+}
+
+// New creates the HTTP server, loads persisted runtime settings + trailer DB, and ensures an API token exists unless AllowOpenAdmin is enabled.
+func New(cfg config.Config, client drive.DriveClient, store *media.Store, resolver *media.Resolver, queue *push.Queue) *Server {
+	token, tokenSource := resolveInitialAPIToken(cfg, store)
 
 	sm := config.NewSettingsManager(store, cfg)
 	cur := sm.Get()
@@ -140,7 +225,33 @@ func New(cfg config.Config, client drive.DriveClient, store *media.Store, resolv
 	})
 
 	avSvc := initAVScan(store)
-	mttMod, mttTmpDir := initMTTLite(cfg, store, token)
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
+	s := &Server{
+		cfg:            cfg,
+		settings:       sm,
+		client:         client,
+		store:          store,
+		resolver:       resolver,
+		trailer:        tr,
+		magnets:        magAgg,
+		subtitles:      subSvc,
+		actors:         actorSvc,
+		meta:           metaSvc,
+		playlog:        playlogSvc,
+		translator:     trans,
+		avscan:         avSvc,
+		queue:          queue,
+		apiToken:       token,
+		tokenSource:    tokenSource,
+		mux:            http.NewServeMux(),
+		hitLogState:    make(map[string]hitLogEntry),
+		shutdownCtx:    shutdownCtx,
+		shutdownCancel: shutdownCancel,
+	}
+
+	mttMod, mttTmpDir := initMTTLite(cfg, store, s.APIToken)
+	s.mttlite = mttMod
+	s.mttTempDir = mttTmpDir
 
 	defaultStrmDir := ""
 	if strings.TrimSpace(cfg.DataDir) != "" {
@@ -159,37 +270,12 @@ func New(cfg config.Config, client drive.DriveClient, store *media.Store, resolv
 		Trailer:            tr,
 		DefaultStrmDir:     defaultStrmDir,
 		DefaultPlayBaseURL: fmt.Sprintf("http://127.0.0.1:%d", port),
-		APIToken:           token,
+		APITokenProvider:   s.APIToken,
 	})
-	if embyErr != nil {
-		embySvc = nil
+	if embyErr == nil {
+		s.emby = embySvc
 	}
 
-	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
-	s := &Server{
-		cfg:            cfg,
-		settings:       sm,
-		client:         client,
-		store:          store,
-		resolver:       resolver,
-		trailer:        tr,
-		magnets:        magAgg,
-		subtitles:      subSvc,
-		actors:         actorSvc,
-		meta:           metaSvc,
-		playlog:        playlogSvc,
-		translator:     trans,
-		avscan:         avSvc,
-		mttlite:        mttMod,
-		emby:           embySvc,
-		mttTempDir:     mttTmpDir,
-		queue:          queue,
-		apiToken:       token,
-		mux:            http.NewServeMux(),
-		hitLogState:    make(map[string]hitLogEntry),
-		shutdownCtx:    shutdownCtx,
-		shutdownCancel: shutdownCancel,
-	}
 	s.wireEmbyPushHook()
 	s.registerRoutes()
 	return s
@@ -243,8 +329,50 @@ func (s *Server) Close() {
 	}
 }
 
-// APIToken returns the active API token (empty only if AllowOpenAdmin=true and no env token set).
-func (s *Server) APIToken() string { return s.apiToken }
+// APIToken returns the active API token (empty only if AllowOpenAdmin=true and no token set).
+func (s *Server) APIToken() string {
+	s.tokenMu.RLock()
+	tok := s.apiToken
+	s.tokenMu.RUnlock()
+	return tok
+}
+
+// APITokenSource returns how the current API token was configured ("env" | "auto" | "custom" | "open").
+func (s *Server) APITokenSource() string {
+	s.tokenMu.RLock()
+	src := s.tokenSource
+	s.tokenMu.RUnlock()
+	return src
+}
+
+// UpdateAPIToken validates, persists to SQLite, and hot-reloads the server API token across all subsystems without restart.
+func (s *Server) UpdateAPIToken(raw string) (string, error) {
+	newTok, err := ValidateAPIToken(raw)
+	if err != nil {
+		return "", err
+	}
+	s.tokenMu.Lock()
+	if s.store != nil {
+		if err := s.store.SetMeta(metaKeyAPIToken, newTok); err != nil {
+			s.tokenMu.Unlock()
+			return "", err
+		}
+		if err := s.store.SetMeta(metaKeyAPITokenEnvHash, hashAPITokenEnv(s.cfg.APIToken)); err != nil {
+			s.tokenMu.Unlock()
+			return "", err
+		}
+	}
+	oldTok := s.apiToken
+	s.apiToken = newTok
+	s.tokenSource = "custom"
+	s.tokenMu.Unlock()
+
+	if s.mttlite != nil {
+		s.mttlite.AddExtraRedactSecrets(oldTok, newTok)
+	}
+	log.Printf("API token hot-reloaded (len=%d, source=custom)", len(newTok))
+	return newTok, nil
+}
 
 func (s *Server) registerRoutes() {
 	// Root & Admin UI
@@ -340,8 +468,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/jobs/{id}/retry", s.requireAuth(s.handleJobRetry))
 	s.mux.HandleFunc("DELETE /api/jobs/{id}", s.requireAuth(s.handleJobDelete))
 
-	// 115 Auth (QR Code Login + Manual Cookie)
+	// 115 Auth (QR Code Login + Manual Cookie) & API Token Hot-Reload
 	s.mux.HandleFunc("GET /api/auth/status", s.requireAuth(s.handleAuthStatus))
+	s.mux.HandleFunc("GET /api/auth/token", s.requireAuth(s.handleTokenInfo))
+	s.mux.HandleFunc("PUT /api/auth/token", s.requireAuth(s.handleTokenUpdate))
 	s.mux.HandleFunc("POST /api/auth/qrcode/start", s.requireAuth(s.handleQRStart))
 	s.mux.HandleFunc("GET /api/auth/qrcode/poll", s.requireAuth(s.handleQRPoll))
 	s.mux.HandleFunc("POST /api/auth/cookie", s.requireAuth(s.handleSetCookie))
@@ -531,11 +661,12 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) isAuthenticated(r *http.Request) bool {
-	if s.apiToken == "" {
+	active := s.APIToken()
+	if active == "" {
 		return true
 	}
 	provided := extractToken(r)
-	return subtle.ConstantTimeCompare([]byte(provided), []byte(s.apiToken)) == 1
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(active)) == 1
 }
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {

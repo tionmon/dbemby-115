@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavDB 助手（预告 / VR / 短评 / 115 / Emby）
 // @namespace    https://github.com/tionmon/dbemby
-// @version      1.8.2
+// @version      1.8.3
 // @description  JavDB 作品页与列表页增强：Emby 一键并发预刮削与 STRM 极速入库、详情页自动预热、全屏沉浸海报墙、自定义列表卡片与过滤、外挂字幕 115 直传、演员百科与跨设备收藏屏蔽、4 站稳定磁力聚合、预告片/VR、标题翻译与 302 极速起播。
 // @author       tionmon
 // @match        https://javdb.com/*

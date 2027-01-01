@@ -1,8 +1,10 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"strings"
+	"time"
 )
 
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
@@ -10,6 +12,58 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":   true,
 		"auth": st,
+	})
+}
+
+func (s *Server) handleTokenInfo(w http.ResponseWriter, r *http.Request) {
+	tok := s.APIToken()
+	embyReady := s.emby != nil && s.emby.Config().IsReady()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"configured": tok != "",
+		"source":     s.APITokenSource(),
+		"masked":     MaskAPIToken(tok),
+		"length":     len(tok),
+		"embyReady":  embyReady,
+	})
+}
+
+func (s *Server) handleTokenUpdate(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Token           string `json:"token"`
+		Generate        bool   `json:"generate"`
+		SyncEmbyWebhook *bool  `json:"syncEmbyWebhook"`
+	}
+	if err := readJSONBody(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
+		return
+	}
+	raw := strings.TrimSpace(body.Token)
+	if raw == "" && body.Generate {
+		raw = GenerateRandomAPIToken()
+	}
+	newTok, err := s.UpdateAPIToken(raw)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	wantSyncEmby := body.SyncEmbyWebhook == nil || *body.SyncEmbyWebhook
+	embySynced := false
+	embyMsg := ""
+	if wantSyncEmby && s.emby != nil && s.emby.Config().IsReady() {
+		syncCtx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+		embySynced, embyMsg = s.emby.SyncWebhookAPIToken(syncCtx, newTok)
+		cancel()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                 true,
+		"token":              newTok,
+		"masked":             MaskAPIToken(newTok),
+		"length":             len(newTok),
+		"source":             s.APITokenSource(),
+		"embyReady":          s.emby != nil && s.emby.Config().IsReady(),
+		"embyWebhookSynced":  embySynced,
+		"embyWebhookMessage": embyMsg,
 	})
 }
 

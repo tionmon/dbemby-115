@@ -625,7 +625,7 @@ func (g *gatewayHandler) handleTranslate(w http.ResponseWriter, r *http.Request)
 
 	translated, usedEngine, err := g.mod.mt.Translate(ctx, q, from, to, rt, false)
 	if err != nil {
-		writeGatewayError(w, http.StatusBadGateway, SanitizeDiagnosticText(err.Error(), rt, g.mod.extraRedactSecrets...))
+		writeGatewayError(w, http.StatusBadGateway, SanitizeDiagnosticText(err.Error(), rt, g.mod.getExtraRedactSecrets()...))
 		return
 	}
 	w.Header().Set("X-MTT-Translate-Engine", usedEngine)

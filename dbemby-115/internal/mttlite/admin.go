@@ -444,7 +444,7 @@ func (m *Module) handleTestTranslate(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	translated, engine, err := tmpClient.Translate(ctx, sample, from, to, rt, true)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, SanitizeDiagnosticText(err.Error(), rt, m.extraRedactSecrets...))
+		writeError(w, http.StatusBadGateway, SanitizeDiagnosticText(err.Error(), rt, m.getExtraRedactSecrets()...))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -669,9 +669,10 @@ func (m *Module) handleExportSanitizedLogs(w http.ResponseWriter, r *http.Reques
 		sb.WriteString(fmt.Sprintf("%s [%s] [%s] %s %s\n",
 			l.CreatedAt.Format(time.RFC3339), strings.ToUpper(l.Level), l.Module, l.Message, l.MetaJSON))
 	}
-	extraSecrets := make([]string, 0, len(m.extraRedactSecrets)+2)
+	dynSecrets := m.getExtraRedactSecrets()
+	extraSecrets := make([]string, 0, len(dynSecrets)+2)
 	extraSecrets = append(extraSecrets, m.auth.APIKey(), m.boot.HMACSecret)
-	extraSecrets = append(extraSecrets, m.extraRedactSecrets...)
+	extraSecrets = append(extraSecrets, dynSecrets...)
 	sanitized := SanitizeDiagnosticText(sb.String(), m.Settings(), extraSecrets...)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="mtt-lite-logs-%s.txt"`, time.Now().Format("20060102-150405")))
