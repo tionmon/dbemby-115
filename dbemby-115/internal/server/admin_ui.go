@@ -960,6 +960,75 @@ const adminHTML = `<!doctype html>
     }
     .gal-tag-pill:hover { color: var(--fg-strong); border-color: var(--border-strong); }
     .gal-tag-pill.is-active { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
+    .gal-series-pill {
+      appearance: none;
+      border: 1px solid var(--success-border);
+      background: var(--success-bg);
+      color: var(--success-fg);
+      border-radius: 6px;
+      padding: 2px 7px;
+      font: 500 11px/1.3 var(--sans);
+      cursor: pointer;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .gal-series-pill:hover { filter: brightness(0.95); }
+    .gal-series-pill.is-active { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
+
+    /* Disciplined Emby STRM Table (single-line ellipsis titles + pinned actions) */
+    .emby-table {
+      width: 100%;
+      table-layout: fixed;
+      border-collapse: collapse;
+    }
+    .emby-table th, .emby-table td {
+      vertical-align: middle;
+    }
+    .emby-col-code { width: 110px; }
+    .emby-col-status { width: 108px; }
+    .emby-col-files { width: 248px; }
+    .emby-col-ms { width: 72px; text-align: right; }
+    .emby-col-act { width: 196px; }
+    .emby-cell-ellipsis {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .emby-title-text {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--fg-strong);
+    }
+    .emby-src-tag {
+      flex: none;
+      font: 500 10.5px/1.2 var(--mono);
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .emby-files-text {
+      display: block;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .emby-act-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: nowrap;
+      white-space: nowrap;
+    }
 
     /* Frameless Cinema Trailer Modal inside /admin */
     .trailer-modal-backdrop {
@@ -1931,6 +2000,11 @@ const adminHTML = `<!doctype html>
                 <div id="galActorFacets" class="gal-facet-chips"></div>
                 <button id="galToggleActorsBtn" type="button" class="btn btn-sm">展开</button>
               </div>
+              <div id="galSeriesFacetRow" class="gal-facet-row" hidden>
+                <span class="gal-facet-label">系列</span>
+                <div id="galSeriesFacets" class="gal-facet-chips"></div>
+                <button id="galToggleSeriesBtn" type="button" class="btn btn-sm">展开</button>
+              </div>
               <div class="gal-facet-row">
                 <span class="gal-facet-label">标签</span>
                 <div id="galTagFacets" class="gal-facet-chips"></div>
@@ -2169,7 +2243,7 @@ const adminHTML = `<!doctype html>
             <div class="form-grid-2">
               <div class="field">
                 <label for="cfgTrailerProxy">DMM 上游代理地址（留空由 LE 直连）</label>
-                <input id="cfgTrailerProxy" class="mono" placeholder="留空直连，或填写反代地址 / 含 {url} 模板" />
+                <input id="cfgTrailerProxy" class="mono" placeholder="留空直连；支持正向代理 http://IP:端口 / socks5h://... 或反代模板" />
               </div>
               <div class="field">
                 <label for="cfgTrailerToken">上游代理 Token（可选）</label>
@@ -3239,15 +3313,15 @@ const adminHTML = `<!doctype html>
                 </div>
               </div>
               <div style="overflow-x:auto">
-                <table>
+                <table class="emby-table">
                   <thead>
                     <tr>
-                      <th>番号</th>
-                      <th>状态</th>
+                      <th class="emby-col-code">番号</th>
+                      <th class="emby-col-status">状态</th>
                       <th>标题 / 来源</th>
-                      <th>STRM / 媒体信息</th>
-                      <th>耗时</th>
-                      <th>操作</th>
+                      <th class="emby-col-files">STRM / 媒体信息</th>
+                      <th class="emby-col-ms">耗时</th>
+                      <th class="emby-col-act">操作</th>
                     </tr>
                   </thead>
                   <tbody id="embyItemsTbody">
@@ -3334,6 +3408,7 @@ const adminHTML = `<!doctype html>
     let galSort = "updated";
     let galActor = "";
     let galTag = "";
+    let galSeries = "";
     let galYear = "";
     let galGroupId = 0;
     let galGroupsCache = [];
@@ -4701,6 +4776,7 @@ const adminHTML = `<!doctype html>
         chips.push({ label: "分组: " + (gObj ? gObj.name : ("#" + galGroupId)), clear: () => { galGroupId = 0; galPage = 1; loadGallery(); } });
       }
       if (galActor) chips.push({ label: "演员: " + galActor, clear: () => { galActor = ""; galPage = 1; loadGallery(); } });
+      if (galSeries) chips.push({ label: "系列: " + galSeries, clear: () => { galSeries = ""; galPage = 1; loadGallery(); } });
       if (galTag) chips.push({ label: "标签: " + galTag, clear: () => { galTag = ""; galPage = 1; loadGallery(); } });
       if (q) chips.push({ label: "关键词: " + q, clear: () => { $("galSearchInput").value = ""; galPage = 1; loadGallery(); } });
       if (!chips.length) { box.hidden = true; return; }
@@ -4723,7 +4799,7 @@ const adminHTML = `<!doctype html>
         clr.className = "btn btn-sm";
         clr.textContent = "清空筛选";
         clr.onclick = () => {
-          galYear = ""; galGroupId = 0; galActor = ""; galTag = ""; $("galSearchInput").value = ""; galPage = 1; loadGallery();
+          galYear = ""; galGroupId = 0; galActor = ""; galSeries = ""; galTag = ""; $("galSearchInput").value = ""; galPage = 1; loadGallery();
         };
         box.append(clr);
       }
@@ -4734,6 +4810,7 @@ const adminHTML = `<!doctype html>
       $("galYearFacets")?.querySelectorAll(".gal-facet-btn").forEach((b) => b.classList.toggle("is-active", b.dataset.val === galYear));
       $("galGroupFacets")?.querySelectorAll(".gal-facet-btn").forEach((b) => b.classList.toggle("is-active", Number(b.dataset.val) === galGroupId));
       $("galActorFacets")?.querySelectorAll(".gal-facet-btn").forEach((b) => b.classList.toggle("is-active", b.dataset.val === galActor));
+      $("galSeriesFacets")?.querySelectorAll(".gal-facet-btn").forEach((b) => b.classList.toggle("is-active", b.dataset.val === galSeries));
       $("galTagFacets")?.querySelectorAll(".gal-facet-btn").forEach((b) => b.classList.toggle("is-active", b.dataset.val === galTag));
     }
 
@@ -4741,12 +4818,13 @@ const adminHTML = `<!doctype html>
       const years = Array.isArray(facets?.years) ? facets.years : [];
       const groups = Array.isArray(facets?.groups) ? facets.groups : [];
       const actors = Array.isArray(facets?.topActors) ? facets.topActors : [];
+      const seriesList = Array.isArray(facets?.topSeries) ? facets.topSeries : [];
       const tags = Array.isArray(facets?.topTags) ? facets.topTags : [];
       galGroupsCache = groups;
       const box = $("galFacetsBox");
       box.hidden = false;
 
-      const sig = JSON.stringify([years, groups, actors, tags]);
+      const sig = JSON.stringify([years, groups, actors, seriesList, tags]);
       if (sig === lastGalFacetsSig) {
         syncGalFacetActiveClasses();
         return;
@@ -4831,6 +4909,29 @@ const adminHTML = `<!doctype html>
       }
       aEl.textContent = "";
       aEl.append(aFrag);
+
+      const sRow = $("galSeriesFacetRow");
+      const sEl = $("galSeriesFacets");
+      if (sRow && sEl) {
+        sRow.hidden = !seriesList.length;
+        const sFrag = document.createDocumentFragment();
+        for (const sr of seriesList) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.dataset.val = sr.name;
+          b.className = "gal-facet-btn" + (galSeries === sr.name ? " is-active" : "");
+          const nm = document.createElement("span");
+          nm.textContent = sr.name;
+          const cnt = document.createElement("span");
+          cnt.className = "gal-facet-cnt";
+          cnt.textContent = String(sr.count);
+          b.append(nm, cnt);
+          b.onclick = () => { galSeries = (galSeries === sr.name ? "" : sr.name); galPage = 1; loadGallery(); };
+          sFrag.append(b);
+        }
+        sEl.textContent = "";
+        sEl.append(sFrag);
+      }
 
       const tEl = $("galTagFacets");
       const tFrag = document.createDocumentFragment();
@@ -5100,10 +5201,20 @@ const adminHTML = `<!doctype html>
         body.append(actorsRow);
       }
 
+      const seriesName = (m.series || "").trim();
       const tags = Array.isArray(m.tags) ? m.tags : [];
-      if (tags.length) {
+      if (seriesName || tags.length) {
         const tagsRow = document.createElement("div");
         tagsRow.className = "gal-tags";
+        if (seriesName) {
+          const sb = document.createElement("button");
+          sb.type = "button";
+          sb.className = "gal-series-pill" + (galSeries === seriesName ? " is-active" : "");
+          sb.textContent = "系列 · " + seriesName;
+          sb.title = "点击筛选同系列作品：" + seriesName;
+          sb.onclick = () => { galSeries = (galSeries === seriesName ? "" : seriesName); galPage = 1; loadGallery(); };
+          tagsRow.append(sb);
+        }
         const maxInit = 6;
         const appendTagBtn = (tg) => {
           const tb = document.createElement("button");
@@ -5151,6 +5262,7 @@ const adminHTML = `<!doctype html>
         if (galYear) qs.set("year", galYear);
         if (galGroupId) qs.set("groupId", String(galGroupId));
         if (galActor) qs.set("actor", galActor);
+        if (galSeries) qs.set("series", galSeries);
         if (galTag) qs.set("tag", galTag);
         const res = await api("/api/library/cards?" + qs.toString(), { signal: galAbortCtrl.signal });
         if (mySeq !== galReqSeq) return;
@@ -5223,6 +5335,11 @@ const adminHTML = `<!doctype html>
       const el = $("galActorFacets");
       const exp = el.classList.toggle("is-expanded");
       $("galToggleActorsBtn").textContent = exp ? "收起" : "展开";
+    };
+    $("galToggleSeriesBtn").onclick = () => {
+      const el = $("galSeriesFacets");
+      const exp = el.classList.toggle("is-expanded");
+      $("galToggleSeriesBtn").textContent = exp ? "收起" : "展开";
     };
     $("galToggleTagsBtn").onclick = () => {
       const el = $("galTagFacets");
@@ -7616,19 +7733,38 @@ const adminHTML = `<!doctype html>
           tdSt.append(pill);
 
           const tdTitle = document.createElement("td");
-          tdTitle.textContent = (it.title || "-") + (it.scrapedSource ? (" [" + it.scrapedSource + "]") : "");
+          const titleWrap = document.createElement("div");
+          titleWrap.className = "emby-cell-ellipsis";
+          const titleSpan = document.createElement("span");
+          titleSpan.className = "emby-title-text";
+          const rawTitle = it.title || "-";
+          titleSpan.textContent = rawTitle;
+          titleSpan.title = it.scrapedSource ? (rawTitle + " [" + it.scrapedSource + "]") : rawTitle;
+          titleWrap.append(titleSpan);
+          if (it.scrapedSource) {
+            const srcBadge = document.createElement("span");
+            srcBadge.className = "emby-src-tag";
+            srcBadge.textContent = it.scrapedSource;
+            titleWrap.append(srcBadge);
+          }
+          tdTitle.append(titleWrap);
 
           const tdFiles = document.createElement("td");
-          tdFiles.className = "mono";
+          const filesSpan = document.createElement("span");
+          filesSpan.className = "mono emby-files-text";
           const strmTxt = Array.isArray(it.strmFiles) && it.strmFiles.length ? it.strmFiles.join(", ") : (it.strmDir || "-");
-          tdFiles.textContent = it.mediaInfo ? (strmTxt + " · " + it.mediaInfo) : strmTxt;
+          const fullFiles = it.mediaInfo ? (strmTxt + " · " + it.mediaInfo) : strmTxt;
+          filesSpan.textContent = fullFiles;
+          filesSpan.title = fullFiles;
+          tdFiles.append(filesSpan);
 
           const tdMs = document.createElement("td");
-          tdMs.className = "mono";
+          tdMs.className = "mono emby-col-ms";
           tdMs.textContent = it.lastElapsedMs ? ((it.lastElapsedMs / 1000).toFixed(2) + "s") : "-";
 
           const tdAct = document.createElement("td");
-          tdAct.className = "row";
+          const actRow = document.createElement("div");
+          actRow.className = "emby-act-row";
           if (it.embyUrl && /^https?:\/\//i.test(it.embyUrl)) {
             const openA = document.createElement("a");
             openA.className = "btn btn-sm btn-primary";
@@ -7636,7 +7772,7 @@ const adminHTML = `<!doctype html>
             openA.target = "_blank";
             openA.rel = "noopener noreferrer";
             openA.textContent = "打开 Emby";
-            tdAct.append(openA);
+            actRow.append(openA);
           }
           const reBtn = document.createElement("button");
           reBtn.type = "button";
@@ -7658,14 +7794,16 @@ const adminHTML = `<!doctype html>
           delBtn.textContent = "移除";
           delBtn.onclick = async () => {
             if (delBtn.disabled) return;
+            if (!confirm("确认从 Emby 移除 " + it.code + "？\n将同步删除本地 STRM 目录并通知 Emby 移出媒体库（不会删除 115 网盘原文件）。")) return;
             delBtn.disabled = true;
             try {
-              await api("/api/emby/items/" + encodeURIComponent(it.code), { method: "DELETE" });
-              toast("已移除记录 " + it.code);
+              const dr = await api("/api/emby/items/" + encodeURIComponent(it.code) + "?deleteFiles=1", { method: "DELETE" });
+              toast("已移除 " + it.code + (dr.notifiedEmby ? "（已删 STRM 并通知 Emby 同步移除）" : ""));
               loadEmbyItems();
             } catch (e) { toast("移除失败：" + e.message); delBtn.disabled = false; }
           };
-          tdAct.append(reBtn, delBtn);
+          actRow.append(reBtn, delBtn);
+          tdAct.append(actRow);
           tr.append(tdCode, tdSt, tdTitle, tdFiles, tdMs, tdAct);
           frag.append(tr);
         });

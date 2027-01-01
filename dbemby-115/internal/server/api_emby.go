@@ -288,23 +288,17 @@ func (s *Server) handleEmbyItemDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	deleteFiles := r.URL.Query().Get("deleteFiles") == "1" || strings.EqualFold(r.URL.Query().Get("deleteFiles"), "true")
-	if deleteFiles {
-		cfg := s.emby.Config()
-		if _, dir, err := emby.LocalWorkDir(cfg.StrmLocalDir, code); err == nil && dir != "" {
-			cleanRoot := filepath.Clean(cfg.StrmLocalDir)
-			if strings.HasPrefix(dir, cleanRoot+string(filepath.Separator)) {
-				_ = os.RemoveAll(dir)
-			}
-		}
-	}
-	if err := s.emby.Store().Delete(code); err != nil {
+	removedFiles, notifiedEmby, err := s.emby.DeleteItem(r.Context(), code, deleteFiles)
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":    true,
-		"code":  code,
-		"stats": s.emby.Store().Stats(),
+		"ok":           true,
+		"code":         code,
+		"removedFiles": removedFiles,
+		"notifiedEmby": notifiedEmby,
+		"stats":        s.emby.Store().Stats(),
 	})
 }
 

@@ -1090,11 +1090,31 @@ func (s *Service) SyncFromEmby(ctx context.Context) (*SyncResult, error) {
 		if srvID == "" {
 			srvID = cfg.ServerID
 		}
+		normPath := strings.ReplaceAll(m.Path, `\`, "/")
+		var strmFiles []string
+		if _, localDir, dErr := LocalWorkDir(cfg.StrmLocalDir, code); dErr == nil {
+			if ents, rErr := os.ReadDir(localDir); rErr == nil {
+				for _, ent := range ents {
+					if ent.IsDir() {
+						continue
+					}
+					nm := ent.Name()
+					low := strings.ToLower(nm)
+					if strings.HasSuffix(low, ".strm") && !strings.HasSuffix(low, "-trailer.strm") {
+						strmFiles = append(strmFiles, nm)
+					}
+				}
+			}
+		}
+		if len(strmFiles) == 0 && strings.HasSuffix(strings.ToLower(normPath), ".strm") {
+			strmFiles = []string{path.Base(normPath)}
+		}
 		batch = append(batch, ItemRecord{
 			Code:       code,
 			EmbyItemID: m.ID,
 			ServerID:   srvID,
-			StrmDir:    path.Dir(strings.ReplaceAll(m.Path, `\`, "/")),
+			StrmDir:    path.Dir(normPath),
+			StrmFiles:  strmFiles,
 			Title:      m.Name,
 			MediaInfo:  SummarizeMovieMediaStreams(m),
 			Status:     "ready",
@@ -1110,6 +1130,46 @@ func (s *Service) SyncFromEmby(ctx context.Context) (*SyncResult, error) {
 		Matched:   len(batch),
 		ElapsedMs: time.Since(started).Milliseconds(),
 	}, nil
+}
+
+// DeleteItem removes an item from the local Emby index, optionally deletes its local STRM directory,
+// and notifies Emby Server so the removed work disappears from the Emby library immediately (never touching 115 cloud files).
+func (s *Service) DeleteItem(ctx context.Context, rawCode string, deleteFiles bool) (removedFiles bool, notifiedEmby bool, err error) {
+	code := media.NormalizeCode(rawCode)
+	if code == "" {
+		return false, false, fmt.Errorf("invalid code")
+	}
+	cfg := s.cfgMgr.Get()
+	embyDir := EmbyWorkDir(cfg.StrmEmbyPath, code)
+	if prev, ok := s.store.Get(code); ok && strings.TrimSpace(prev.StrmDir) != "" {
+		embyDir = strings.TrimSpace(prev.StrmDir)
+	}
+	if deleteFiles && strings.TrimSpace(cfg.StrmLocalDir) != "" {
+		if _, dir, dErr := LocalWorkDir(cfg.StrmLocalDir, code); dErr == nil && dir != "" {
+			cleanRoot := filepath.Clean(cfg.StrmLocalDir)
+			if strings.HasPrefix(dir, cleanRoot+string(filepath.Separator)) {
+				if _, statErr := os.Stat(dir); statErr == nil {
+					if rmErr := os.RemoveAll(dir); rmErr != nil {
+						return false, false, rmErr
+					}
+					removedFiles = true
+				}
+			}
+		}
+	}
+	if err := s.store.Delete(code); err != nil {
+		return removedFiles, false, err
+	}
+	if deleteFiles && cfg.IsReady() && embyDir != "" {
+		notifyCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		if nErr := s.client.NotifyPathDeleted(notifyCtx, cfg.ServerURL, cfg.APIKey, embyDir); nErr == nil {
+			notifiedEmby = true
+		} else {
+			log.Printf("EMBY DELETE-NOTIFY %s | WARN: %v", code, nErr)
+		}
+	}
+	return removedFiles, notifiedEmby, nil
 }
 
 // BootstrapFreshEmby executes full zero-touch Emby setup and auto-persists all settings into dbemby-115 + MTT.

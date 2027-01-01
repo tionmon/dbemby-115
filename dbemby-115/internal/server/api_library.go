@@ -88,6 +88,7 @@ func (s *Server) handleLibraryCards(w http.ResponseWriter, r *http.Request) {
 
 	actorCounts := make(map[string]int)
 	tagCounts := make(map[string]int)
+	seriesCounts := make(map[string]int)
 	yearCounts := make(map[string]int)
 	metaWithCover := 0
 
@@ -95,6 +96,7 @@ func (s *Server) handleLibraryCards(w http.ResponseWriter, r *http.Request) {
 	terms := strings.Fields(q)
 	actorFilter := strings.TrimSpace(r.URL.Query().Get("actor"))
 	tagFilter := strings.TrimSpace(r.URL.Query().Get("tag"))
+	seriesFilter := strings.TrimSpace(r.URL.Query().Get("series"))
 	yearFilter := strings.TrimSpace(r.URL.Query().Get("year"))
 	groupFilter, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("groupId")), 10, 64)
 	filter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("filter")))
@@ -163,6 +165,9 @@ func (s *Server) handleLibraryCards(w http.ResponseWriter, r *http.Request) {
 				tagCounts[t]++
 			}
 		}
+		if ser := strings.TrimSpace(m.Series); ser != "" {
+			seriesCounts[ser]++
+		}
 
 		cardGroups := groupMemberships[code]
 		if cardGroups == nil {
@@ -223,9 +228,15 @@ func (s *Server) handleLibraryCards(w http.ResponseWriter, r *http.Request) {
 					break
 				}
 			}
+			if !foundTag && m.Series != "" && strings.EqualFold(strings.TrimSpace(m.Series), tagFilter) {
+				foundTag = true
+			}
 			if !foundTag {
 				continue
 			}
+		}
+		if seriesFilter != "" && !strings.EqualFold(strings.TrimSpace(m.Series), seriesFilter) {
+			continue
 		}
 		if len(terms) > 0 {
 			var sb strings.Builder
@@ -317,6 +328,20 @@ func (s *Server) handleLibraryCards(w http.ResponseWriter, r *http.Request) {
 	})
 	if len(topTags) > 48 {
 		topTags = topTags[:48]
+	}
+
+	topSeries := make([]libraryFacetItem, 0, len(seriesCounts))
+	for name, cnt := range seriesCounts {
+		topSeries = append(topSeries, libraryFacetItem{Name: name, Count: cnt})
+	}
+	sort.Slice(topSeries, func(i, j int) bool {
+		if topSeries[i].Count != topSeries[j].Count {
+			return topSeries[i].Count > topSeries[j].Count
+		}
+		return topSeries[i].Name < topSeries[j].Name
+	})
+	if len(topSeries) > 40 {
+		topSeries = topSeries[:40]
 	}
 
 	years := make([]libraryFacetItem, 0, len(yearCounts))
@@ -451,6 +476,7 @@ func (s *Server) handleLibraryCards(w http.ResponseWriter, r *http.Request) {
 		"facets": map[string]any{
 			"topActors": topActors,
 			"topTags":   topTags,
+			"topSeries": topSeries,
 			"years":     years,
 			"groups":    allGroups,
 		},

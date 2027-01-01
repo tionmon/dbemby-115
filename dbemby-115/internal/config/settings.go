@@ -190,7 +190,8 @@ func SanitizeRuntimeSettings(in, fallback RuntimeSettings) RuntimeSettings {
 	out.TrailerProxyURL = strings.TrimSpace(out.TrailerProxyURL)
 	if out.TrailerProxyURL != "" {
 		low := strings.ToLower(out.TrailerProxyURL)
-		if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") {
+		if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") &&
+			!strings.HasPrefix(low, "socks5://") && !strings.HasPrefix(low, "socks5h://") {
 			out.TrailerProxyURL = ""
 		}
 	}

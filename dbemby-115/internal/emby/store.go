@@ -203,7 +203,7 @@ const embyUpsertSQL = `
 		emby_item_id = CASE WHEN excluded.emby_item_id <> '' THEN excluded.emby_item_id ELSE emby_items.emby_item_id END,
 		server_id = CASE WHEN excluded.server_id <> '' THEN excluded.server_id ELSE emby_items.server_id END,
 		strm_dir = CASE WHEN excluded.strm_dir <> '' THEN excluded.strm_dir ELSE emby_items.strm_dir END,
-		strm_files_json = CASE WHEN excluded.strm_files_json <> '[]' THEN excluded.strm_files_json ELSE emby_items.strm_files_json END,
+		strm_files_json = CASE WHEN excluded.strm_files_json NOT IN ('', '[]', 'null') THEN excluded.strm_files_json ELSE emby_items.strm_files_json END,
 		trailer_url = CASE WHEN excluded.trailer_url <> '' THEN excluded.trailer_url ELSE emby_items.trailer_url END,
 		title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE emby_items.title END,
 		scraped_source = CASE WHEN excluded.scraped_source <> '' THEN excluded.scraped_source ELSE emby_items.scraped_source END,
@@ -259,12 +259,12 @@ func (s *Store) Upsert(rec ItemRecord) error {
 	if rec.Status == "" {
 		rec.Status = "ready"
 	}
+	filesJSON := []byte("[]")
 	if len(rec.StrmFiles) > 0 {
 		rec.StrmFiles = append([]string(nil), rec.StrmFiles...)
-	}
-	filesJSON, _ := json.Marshal(rec.StrmFiles)
-	if len(filesJSON) == 0 {
-		filesJSON = []byte("[]")
+		if b, err := json.Marshal(rec.StrmFiles); err == nil && len(b) > 0 {
+			filesJSON = b
+		}
 	}
 
 	// Keep writeMu across SQLite commit + brief RAM update so DB & RAM stay strictly linearizable.
@@ -311,12 +311,12 @@ func (s *Store) UpsertBatch(records []ItemRecord) error {
 		if rec.Status == "" {
 			rec.Status = "ready"
 		}
+		fj := []byte("[]")
 		if len(rec.StrmFiles) > 0 {
 			rec.StrmFiles = append([]string(nil), rec.StrmFiles...)
-		}
-		fj, _ := json.Marshal(rec.StrmFiles)
-		if len(fj) == 0 {
-			fj = []byte("[]")
+			if b, err := json.Marshal(rec.StrmFiles); err == nil && len(b) > 0 {
+				fj = b
+			}
 		}
 		prepped = append(prepped, preparedRec{rec: rec, canon: canon, filesJSON: string(fj)})
 	}

@@ -7,7 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
+	"image"
+	"image/draw"
+	"image/jpeg"
+	_ "image/png"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -621,6 +626,75 @@ func (s *Service) downloadSafeImage(ctx context.Context, imgHC *http.Client, raw
 	return raw, nil
 }
 
+// normalizePosterForEmby guarantees a crisp portrait poster matching Emby's 2:3 Movie Primary slot.
+// - Already 2:3-ish portrait (0.58 <= w/h <= 0.78): untouched raw bytes (zero re-encoding loss).
+// - Full JAV DVD jacket (w/h >= 1.32, e.g. 2184x1468 or 800x538): right-aligned 2:3 crop (front cover only).
+// - Square or 4:3 cover (0.78 < w/h < 1.32, e.g. FC2/digital/VR): center-horizontal 2:3 crop.
+// - Ultra-tall banner (w/h < 0.58): top-biased 2:3 vertical crop so faces near the top stay intact.
+func normalizePosterForEmby(raw []byte) []byte {
+	if len(raw) == 0 {
+		return raw
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return raw
+	}
+	ratio := float64(cfg.Width) / float64(cfg.Height)
+	if ratio >= 0.58 && ratio <= 0.78 {
+		return raw
+	}
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return raw
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return raw
+	}
+	var crop image.Rectangle
+	const targetRatio = 2.0 / 3.0
+	if ratio >= 1.32 {
+		// Classic JAV DVD full jacket: right side is the front cover.
+		tw := int(math.Round(float64(h) * targetRatio))
+		if tw > w {
+			tw = w
+		}
+		crop = image.Rect(b.Max.X-tw, b.Min.Y, b.Max.X, b.Max.Y)
+	} else if ratio > 0.78 {
+		// Square / 4:3 cover: center-crop horizontally to 2:3.
+		tw := int(math.Round(float64(h) * targetRatio))
+		if tw > w {
+			tw = w
+		}
+		x0 := b.Min.X + (w-tw)/2
+		crop = image.Rect(x0, b.Min.Y, x0+tw, b.Max.Y)
+	} else {
+		// Ultra-tall banner: top-biased 2:3 crop.
+		th := int(math.Round(float64(w) / targetRatio))
+		if th > h {
+			th = h
+		}
+		y0 := b.Min.Y + (h-th)/5
+		crop = image.Rect(b.Min.X, y0, b.Max.X, y0+th)
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, crop.Dx(), crop.Dy()))
+	draw.Draw(dst, dst.Bounds(), img, crop.Min, draw.Src)
+	var out bytes.Buffer
+	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: 92}); err != nil || out.Len() == 0 {
+		return raw
+	}
+	return out.Bytes()
+}
+
+func imageDimensions(raw []byte) (int, int) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return 0, 0
+	}
+	return cfg.Width, cfg.Height
+}
+
 // writeWorkAssets writes movie.nfo, trailers/trailer.strm, poster.jpg, fanart.jpg, and backdrop1..N.jpg concurrently.
 func (s *Service) writeWorkAssets(ctx context.Context, cfg Config, work *ScrapedWork, localDir string, forceOverwrite bool) (wroteTrailer bool, wroteImages int, err error) {
 	if err := os.MkdirAll(localDir, 0o755); err != nil {
@@ -682,7 +756,7 @@ func (s *Service) writeWorkAssets(ctx context.Context, cfg Config, work *Scraped
 		}
 	}
 
-	// 3. Download & write poster.jpg, fanart.jpg (+ zero-cost thumb.jpg), and backdrop1..N.jpg concurrently
+	// 3. Download & write fanart.jpg (+ zero-cost thumb.jpg), poster.jpg (2:3 Emby-normalized), and backdrop1..N.jpg concurrently
 	if cfg.WriteArtwork {
 		proxyURL := ""
 		var mtRT *mttlite.RuntimeSettings
@@ -692,7 +766,61 @@ func (s *Service) writeWorkAssets(ctx context.Context, cfg Config, work *Scraped
 		}
 		imgHC := s.getPooledImageClient(proxyURL)
 
-		// Poster (prefer MTT smart-cropped primary image!)
+		// Shared fanart bytes channel so poster fallback reuses the downloaded cover with ZERO extra round-trip,
+		// and HD widescreen stills can upgrade tiny/square fanart (e.g. 300x300 amateur covers).
+		fanartDone := make(chan struct{})
+		var (
+			fanartMu       sync.Mutex
+			fanartRaw      []byte
+			fanartNeedsHD  bool
+			fanartUpgraded bool
+		)
+
+		// Fanart (direct download first for ~0.25s speed; fall back to MetaTube backdrop only if direct fails)
+		fanartPath := filepath.Join(localDir, "fanart.jpg")
+		thumbPath := filepath.Join(localDir, "thumb.jpg")
+		needFanart := forceOverwrite || !fileExistsNonEmpty(fanartPath) || !fileExistsNonEmpty(thumbPath)
+		if needFanart {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer close(fanartDone)
+				var raw []byte
+				for _, u := range []string{work.BigCoverURL, work.CoverURL, work.ThumbURL} {
+					if b, e := s.downloadSafeImage(ctx, imgHC, u, work.Homepage, 160, 100); e == nil {
+						raw = b
+						break
+					}
+				}
+				if len(raw) == 0 && s.mtt != nil && s.mtt.MetaTube() != nil && work.Provider != "" && work.ProviderID != "" {
+					mtCtx, mtCancel := context.WithTimeout(ctx, 3*time.Second)
+					if b, _, e := s.mtt.MetaTube().FetchImageBytes(mtCtx, "backdrop", work.Provider, work.ProviderID, nil); e == nil && len(b) > 0 {
+						raw = b
+					}
+					mtCancel()
+				}
+				if len(raw) > 0 {
+					fw, fh := imageDimensions(raw)
+					weak := fw < 480 || fh <= 0 || float64(fw)/float64(fh) < 1.15
+					fanartMu.Lock()
+					fanartRaw = raw
+					fanartNeedsHD = weak
+					fanartMu.Unlock()
+					if writeFileAtomic(fanartPath, raw, 0o644) == nil {
+						mu.Lock()
+						wroteImages++
+						mu.Unlock()
+					}
+					if forceOverwrite || !fileExistsNonEmpty(thumbPath) {
+						_ = writeFileAtomic(thumbPath, raw, 0o644)
+					}
+				}
+			}()
+		} else {
+			close(fanartDone)
+		}
+
+		// Poster (prefer MetaTube face-aware 2:3 crop with tight 3s timeout; fall back to zero-network local 2:3 crop!)
 		posterPath := filepath.Join(localDir, "poster.jpg")
 		if forceOverwrite || !fileExistsNonEmpty(posterPath) {
 			wg.Add(1)
@@ -714,13 +842,33 @@ func (s *Service) writeWorkAssets(ctx context.Context, cfg Config, work *Scraped
 						if mtRT.ImageQuality >= 10 && mtRT.ImageQuality <= 100 {
 							q.Set("quality", strconv.Itoa(mtRT.ImageQuality))
 						}
+					} else {
+						// Explicit Emby 2:3 Movie Primary defaults with face-aware auto crop.
+						q.Set("ratio", "0.667")
+						q.Set("auto", "true")
+						q.Set("pos", "1")
+						q.Set("quality", "92")
 					}
-					if b, _, e := s.mtt.MetaTube().FetchImageBytes(ctx, "primary", work.Provider, work.ProviderID, q); e == nil && len(b) > 0 {
+					mtCtx, mtCancel := context.WithTimeout(ctx, 3*time.Second)
+					if b, _, e := s.mtt.MetaTube().FetchImageBytes(mtCtx, "primary", work.Provider, work.ProviderID, q); e == nil && len(b) > 0 {
 						raw = b
 					}
+					mtCancel()
 				}
 				if len(raw) == 0 {
-					for _, u := range []string{work.CoverURL, work.ThumbURL, work.BigCoverURL} {
+					// Reuse already-fetched fanart cover bytes first (0ms extra network), or fetch directly if needed.
+					select {
+					case <-fanartDone:
+					case <-ctx.Done():
+					}
+					fanartMu.Lock()
+					if len(fanartRaw) > 0 {
+						raw = fanartRaw
+					}
+					fanartMu.Unlock()
+				}
+				if len(raw) == 0 {
+					for _, u := range []string{work.BigCoverURL, work.CoverURL, work.ThumbURL} {
 						if b, e := s.downloadSafeImage(ctx, imgHC, u, work.Homepage, 80, 80); e == nil {
 							raw = b
 							break
@@ -728,44 +876,11 @@ func (s *Service) writeWorkAssets(ctx context.Context, cfg Config, work *Scraped
 					}
 				}
 				if len(raw) > 0 {
+					raw = normalizePosterForEmby(raw)
 					if writeFileAtomic(posterPath, raw, 0o644) == nil {
 						mu.Lock()
 						wroteImages++
 						mu.Unlock()
-					}
-				}
-			}()
-		}
-
-		// Fanart (landscape backdrop) + zero-cost thumb.jpg mirror so Emby immediately has Thumb on first scan
-		fanartPath := filepath.Join(localDir, "fanart.jpg")
-		thumbPath := filepath.Join(localDir, "thumb.jpg")
-		if forceOverwrite || !fileExistsNonEmpty(fanartPath) || !fileExistsNonEmpty(thumbPath) {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				var raw []byte
-				if s.mtt != nil && s.mtt.MetaTube() != nil && work.Provider != "" && work.ProviderID != "" {
-					if b, _, e := s.mtt.MetaTube().FetchImageBytes(ctx, "backdrop", work.Provider, work.ProviderID, nil); e == nil && len(b) > 0 {
-						raw = b
-					}
-				}
-				if len(raw) == 0 {
-					for _, u := range []string{work.BigCoverURL, work.CoverURL, work.ThumbURL} {
-						if b, e := s.downloadSafeImage(ctx, imgHC, u, work.Homepage, 160, 100); e == nil {
-							raw = b
-							break
-						}
-					}
-				}
-				if len(raw) > 0 {
-					if writeFileAtomic(fanartPath, raw, 0o644) == nil {
-						mu.Lock()
-						wroteImages++
-						mu.Unlock()
-					}
-					if forceOverwrite || !fileExistsNonEmpty(thumbPath) {
-						_ = writeFileAtomic(thumbPath, raw, 0o644)
 					}
 				}
 			}()
@@ -817,6 +932,27 @@ func (s *Service) writeWorkAssets(ctx context.Context, cfg Config, work *Scraped
 							mu.Lock()
 							wroteImages++
 							mu.Unlock()
+						}
+						// If primary fanart was square or low-res (e.g. 300x300 amateur cover), promote the first crisp HD widescreen still!
+						if needFanart {
+							sw, sh := imageDimensions(raw)
+							if sw >= 640 && sh > 0 && float64(sw)/float64(sh) >= 1.3 {
+								select {
+								case <-fanartDone:
+								case <-ctx.Done():
+									return
+								}
+								fanartMu.Lock()
+								doUpgrade := fanartNeedsHD && !fanartUpgraded
+								if doUpgrade {
+									fanartUpgraded = true
+								}
+								fanartMu.Unlock()
+								if doUpgrade {
+									_ = writeFileAtomic(fanartPath, raw, 0o644)
+									_ = writeFileAtomic(thumbPath, raw, 0o644)
+								}
+							}
 						}
 					}(bdPath, u)
 				}

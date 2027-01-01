@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/net/proxy"
 	"golang.org/x/sync/singleflight"
 
 	"dbemby-115/internal/media"
@@ -199,11 +200,13 @@ type Resolver struct {
 	streamCli  *http.Client
 	hotTTL     time.Duration
 
-	mu              sync.RWMutex
-	netCfg          NetworkConfig
-	ramCache        map[string]ramEntry
-	proxyStreamClis map[string]*http.Client
-	sf              singleflight.Group
+	mu                sync.RWMutex
+	netCfg            NetworkConfig
+	ramCache          map[string]ramEntry
+	proxyStreamClis   map[string]*http.Client
+	forwardClients    map[string]*http.Client
+	forwardStreamClis map[string]*http.Client
+	sf                singleflight.Group
 }
 
 func cloneBoundedTransport(idleTimeout time.Duration, forceH2 bool) *http.Transport {
@@ -245,10 +248,12 @@ func NewResolver(store *media.Store, initialNet NetworkConfig) *Resolver {
 				return nil
 			},
 		},
-		hotTTL:          DefaultHotTTL,
-		netCfg:          initialNet,
-		ramCache:        make(map[string]ramEntry),
-		proxyStreamClis: make(map[string]*http.Client),
+		hotTTL:            DefaultHotTTL,
+		netCfg:            initialNet,
+		ramCache:          make(map[string]ramEntry),
+		proxyStreamClis:   make(map[string]*http.Client),
+		forwardClients:    make(map[string]*http.Client),
+		forwardStreamClis: make(map[string]*http.Client),
 	}
 }
 
@@ -457,18 +462,137 @@ func isMatchingFanzaContent(det *fanzaDetail, normCode, series string, numInt in
 	return err == nil && tailNum == numInt
 }
 
+func isForwardProxyURL(raw, proxyToken string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.Contains(s, "{url}") || strings.TrimSpace(proxyToken) != "" {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "socks5", "socks5h":
+		return true
+	case "http", "https":
+		if u.Path != "" && u.Path != "/" {
+			return false
+		}
+		if u.RawQuery != "" {
+			return false
+		}
+		if u.User != nil {
+			return true
+		}
+		switch u.Port() {
+		case "7890", "7891", "7897", "1080", "1081", "10808", "10809", "20170", "20171", "20172", "3128", "8118", "8888", "9090":
+			return true
+		}
+	}
+	return false
+}
+
+func buildForwardProxyTransport(proxyRaw string, idleTimeout time.Duration) (*http.Transport, error) {
+	pu, err := url.Parse(strings.TrimSpace(proxyRaw))
+	if err != nil || pu.Host == "" {
+		return nil, fmt.Errorf("invalid forward proxy url")
+	}
+	tr := cloneBoundedTransport(idleTimeout, true)
+	switch strings.ToLower(pu.Scheme) {
+	case "http", "https":
+		tr.Proxy = http.ProxyURL(pu)
+	case "socks5", "socks5h":
+		var auth *proxy.Auth
+		if pu.User != nil {
+			pw, _ := pu.User.Password()
+			auth = &proxy.Auth{User: pu.User.Username(), Password: pw}
+		}
+		baseDialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
+		socksDialer, err := proxy.SOCKS5("tcp", pu.Host, auth, baseDialer)
+		if err != nil {
+			return nil, fmt.Errorf("configure socks5 proxy: %w", err)
+		}
+		tr.Proxy = nil
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if cd, ok := socksDialer.(proxy.ContextDialer); ok {
+				return cd.DialContext(ctx, network, addr)
+			}
+			return socksDialer.Dial(network, addr)
+		}
+	default:
+		return nil, fmt.Errorf("unsupported proxy scheme %q", pu.Scheme)
+	}
+	return tr, nil
+}
+
+func (r *Resolver) getForwardHTTPClient(proxyRaw string) (*http.Client, error) {
+	key := strings.TrimSpace(proxyRaw)
+	r.mu.RLock()
+	if c, ok := r.forwardClients[key]; ok {
+		r.mu.RUnlock()
+		return c, nil
+	}
+	r.mu.RUnlock()
+	tr, err := buildForwardProxyTransport(key, 90*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	c := &http.Client{Timeout: 15 * time.Second, Transport: tr}
+	r.mu.Lock()
+	if len(r.forwardClients) >= 16 {
+		r.forwardClients = make(map[string]*http.Client)
+	}
+	r.forwardClients[key] = c
+	r.mu.Unlock()
+	return c, nil
+}
+
+func (r *Resolver) getForwardStreamClient(proxyRaw string) (*http.Client, error) {
+	key := strings.TrimSpace(proxyRaw)
+	r.mu.RLock()
+	if c, ok := r.forwardStreamClis[key]; ok {
+		r.mu.RUnlock()
+		return c, nil
+	}
+	r.mu.RUnlock()
+	tr, err := buildForwardProxyTransport(key, 60*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	c := &http.Client{
+		Timeout:   0,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			if !IsAllowedDMMVideoURL(req.URL.String()) {
+				return errors.New("redirect to disallowed host blocked")
+			}
+			return nil
+		},
+	}
+	r.mu.Lock()
+	if len(r.forwardStreamClis) >= 16 {
+		r.forwardStreamClis = make(map[string]*http.Client)
+	}
+	r.forwardStreamClis[key] = c
+	r.mu.Unlock()
+	return c, nil
+}
+
 func (r *Resolver) buildGraphQLTarget(net NetworkConfig) string {
 	r.mu.RLock()
 	baseGraphQL := r.graphqlURL
 	r.mu.RUnlock()
-	proxy := strings.TrimSpace(net.ProxyURL)
-	if proxy == "" {
+	proxyURL := strings.TrimSpace(net.ProxyURL)
+	if proxyURL == "" || isForwardProxyURL(proxyURL, net.ProxyToken) {
 		return baseGraphQL
 	}
-	if strings.Contains(proxy, "{url}") {
-		return strings.ReplaceAll(proxy, "{url}", url.QueryEscape(baseGraphQL))
+	if strings.Contains(proxyURL, "{url}") {
+		return strings.ReplaceAll(proxyURL, "{url}", url.QueryEscape(baseGraphQL))
 	}
-	clean := reTrailingSlsh.ReplaceAllString(proxy, "")
+	clean := reTrailingSlsh.ReplaceAllString(proxyURL, "")
 	if reGraphQLTail.MatchString(clean) {
 		return clean
 	}
@@ -486,8 +610,8 @@ func buildClientVideoURL(rawURL, serverBaseURL string, net NetworkConfig) (strin
 		strings.HasPrefix(lowBase, "http://localhost")
 
 	// When the server is plain HTTP on a LAN IP, Chrome on https://javdb.com blocks mixed-content <video>.
-	// If the user configured a tokenless HTTPS upstream proxy (e.g. Cloudflare Worker), emit its HTTPS video URL directly!
-	if !isSecureServer && strings.HasPrefix(strings.ToLower(strings.TrimSpace(net.ProxyURL)), "https://") && strings.TrimSpace(net.ProxyToken) == "" {
+	// If the user configured a tokenless HTTPS reverse proxy (e.g. Cloudflare Worker), emit its HTTPS video URL directly!
+	if !isSecureServer && !isForwardProxyURL(net.ProxyURL, net.ProxyToken) && strings.HasPrefix(strings.ToLower(strings.TrimSpace(net.ProxyURL)), "https://") && strings.TrimSpace(net.ProxyToken) == "" {
 		if strings.Contains(net.ProxyURL, "{url}") {
 			return strings.ReplaceAll(net.ProxyURL, "{url}", url.QueryEscape(rawURL)), true
 		}
@@ -538,6 +662,15 @@ type fanzaDetail struct {
 }
 
 func (r *Resolver) postGraphQL(ctx context.Context, query string, variables map[string]any, net NetworkConfig) (map[string]json.RawMessage, error) {
+	fwdProxy := isForwardProxyURL(net.ProxyURL, net.ProxyToken)
+	client := r.httpClient
+	if fwdProxy {
+		var cErr error
+		client, cErr = r.getForwardHTTPClient(net.ProxyURL)
+		if cErr != nil {
+			return nil, cErr
+		}
+	}
 	targetURL := r.buildGraphQLTarget(net)
 	reqBody, err := json.Marshal(map[string]any{
 		"query":     query,
@@ -563,14 +696,14 @@ func (r *Resolver) postGraphQL(ctx context.Context, query string, variables map[
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-		if net.ProxyURL == "" {
+		if net.ProxyURL == "" || fwdProxy {
 			req.Header.Set("Referer", "https://video.dmm.co.jp/")
 			req.Header.Set("Fanza-Device", "BROWSER")
 		} else if net.ProxyToken != "" {
 			req.Header.Set("Authorization", "Bearer "+net.ProxyToken)
 		}
 
-		resp, err := r.httpClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err
 			continue
@@ -1065,9 +1198,10 @@ func (r *Resolver) ProxyVideo(w http.ResponseWriter, req *http.Request, rawVideo
 		return
 	}
 	net := r.NetworkConfig()
+	fwdProxy := isForwardProxyURL(net.ProxyURL, net.ProxyToken)
 	upstreamURL := clean
 	useProxyAuth := false
-	if net.ProxyURL != "" {
+	if net.ProxyURL != "" && !fwdProxy {
 		if strings.Contains(net.ProxyURL, "{url}") {
 			upstreamURL = strings.ReplaceAll(net.ProxyURL, "{url}", url.QueryEscape(clean))
 		} else {
@@ -1091,7 +1225,14 @@ func (r *Resolver) ProxyVideo(w http.ResponseWriter, req *http.Request, rawVideo
 	}
 
 	client := r.streamCli
-	if net.ProxyURL != "" {
+	if fwdProxy {
+		fc, fErr := r.getForwardStreamClient(net.ProxyURL)
+		if fErr != nil {
+			http.Error(w, fmt.Sprintf("proxy config failed: %v", fErr), http.StatusBadGateway)
+			return
+		}
+		client = fc
+	} else if net.ProxyURL != "" {
 		proxyHost := ""
 		if pu, pErr := url.Parse(strings.TrimSpace(net.ProxyURL)); pErr == nil {
 			proxyHost = strings.ToLower(pu.Hostname())

@@ -1,9 +1,13 @@
 package emby
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -557,5 +561,95 @@ func TestFastProviderAndBucketPrecreation(t *testing.T) {
 		if err != nil || !st.IsDir() {
 			t.Fatalf("expected bucket dir %s to exist, err=%v", b, err)
 		}
+	}
+}
+
+func TestNormalizePosterForEmbyAndStoreStrmFilesPreservation(t *testing.T) {
+	// 1. Classic JAV DVD full jacket (800x538) -> right-aligned 2:3 crop (359x538)
+	makeRectJPEG := func(w, h int, rightRed bool) []byte {
+		img := image.NewRGBA(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				if rightRed && x >= w/2 {
+					img.Set(x, y, color.RGBA{R: 220, G: 30, B: 30, A: 255})
+				} else {
+					img.Set(x, y, color.RGBA{R: 30, G: 60, B: 200, A: 255})
+				}
+			}
+		}
+		var buf bytes.Buffer
+		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 90}); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	dvdRaw := makeRectJPEG(800, 538, true)
+	dvdOut := normalizePosterForEmby(dvdRaw)
+	w, h := imageDimensions(dvdOut)
+	if w != 359 || h != 538 {
+		t.Fatalf("expected right-cropped 359x538 poster from 800x538 jacket, got %dx%d", w, h)
+	}
+	// Verify it cropped the RIGHT side (red), not the left side (blue)!
+	decoded, _, err := image.Decode(bytes.NewReader(dvdOut))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, _, b, _ := decoded.At(w/2, h/2).RGBA()
+	if r <= b {
+		t.Fatalf("expected right-half red front cover, got R=%d B=%d", r, b)
+	}
+
+	// 2. Square 300x300 cover -> center-cropped 200x300 (exact 2:3)
+	sqOut := normalizePosterForEmby(makeRectJPEG(300, 300, false))
+	sw, sh := imageDimensions(sqOut)
+	if sw != 200 || sh != 300 {
+		t.Fatalf("expected center-cropped 200x300 poster from 300x300 square, got %dx%d", sw, sh)
+	}
+
+	// 3. Already portrait 400x600 -> untouched raw bytes
+	portRaw := makeRectJPEG(400, 600, false)
+	portOut := normalizePosterForEmby(portRaw)
+	if !bytes.Equal(portRaw, portOut) {
+		t.Fatal("expected already-2:3 portrait bytes to pass through untouched")
+	}
+
+	// 4. Store.Upsert with StrmFiles=nil must NEVER overwrite existing strm_files_json with 'null'
+	dbPath := filepath.Join(t.TempDir(), "emby_store.db")
+	ms, err := media.OpenStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ms.Close()
+	st, err := NewStore(ms.DB(), ms.ReadDB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Upsert(ItemRecord{
+		Code:       "JUR-941",
+		EmbyItemID: "162",
+		StrmDir:    "/strm/J/JUR-941",
+		StrmFiles:  []string{"JUR-941.strm"},
+		Status:     "ready",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate probeMediaInfoAsync upserting MediaInfo with StrmFiles: nil
+	if err := st.Upsert(ItemRecord{
+		Code:       "JUR-941",
+		EmbyItemID: "162",
+		MediaInfo:  "1080p H264/AAC · 1:58:35",
+		Status:     "ready",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Reload fresh Store from SQLite to confirm DB row wasn't clobbered to 'null'!
+	st2, err := NewStore(ms.DB(), ms.ReadDB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := st2.Get("JUR-941")
+	if !ok || len(got.StrmFiles) != 1 || got.StrmFiles[0] != "JUR-941.strm" || got.MediaInfo != "1080p H264/AAC · 1:58:35" {
+		t.Fatalf("expected StrmFiles preserved across nil-slice upsert & reload, got ok=%v rec=%+v", ok, got)
 	}
 }

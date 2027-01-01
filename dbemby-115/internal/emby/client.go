@@ -349,6 +349,26 @@ func (c *Client) NotifyPathUpdated(ctx context.Context, serverURL, apiKey string
 	return err
 }
 
+// NotifyPathDeleted tells Emby Server that a work directory has been removed so it disappears from the library immediately.
+func (c *Client) NotifyPathDeleted(ctx context.Context, serverURL, apiKey, embyDir string) error {
+	clean := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(embyDir), `\`, "/"), "/")
+	if clean == "" || clean == "/" {
+		return nil
+	}
+	type updateItem struct {
+		Path       string `json:"Path"`
+		UpdateType string `json:"UpdateType"`
+	}
+	updates := []updateItem{{Path: clean, UpdateType: "Deleted"}}
+	if parent := path.Dir(clean); parent != "" && parent != "." && parent != "/" {
+		updates = append(updates, updateItem{Path: parent, UpdateType: "Modified"})
+	}
+	_, _, err := c.doJSON(ctx, http.MethodPost, embyEndpoint(serverURL, "/Library/Media/Updated"), apiKey, map[string]any{
+		"Updates": updates,
+	}, nil)
+	return err
+}
+
 // RefreshLibrary triggers a non-destructive new-file scan via POST /Library/Refresh.
 // NOTE: We intentionally avoid POST /Items/{LibraryId}/Refresh?Recursive=true because on Emby 4.8
 // recursive metadata refresh resets MediaStreams on existing .strm items across the whole library.

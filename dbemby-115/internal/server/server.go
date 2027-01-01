@@ -35,7 +35,7 @@ import (
 	"dbemby-115/internal/translate"
 )
 
-const Version = "1.8.3"
+const Version = "1.8.4"
 
 const metaKeyAPIToken = "api_token_v1"
 
