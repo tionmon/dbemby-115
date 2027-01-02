@@ -969,6 +969,7 @@ func (c *MetaTubeClient) SearchMovieWithFallbackFiltered(ctx context.Context, pa
 	}
 
 	var lastErr error
+	var editionFallback []MovieSearchResult
 	for _, code := range candidates {
 		results, err := c.SearchMovies(ctx, code, singleProvider, true)
 		if err != nil {
@@ -980,11 +981,21 @@ func (c *MetaTubeClient) SearchMovieWithFallbackFiltered(ctx context.Context, pa
 		for _, r := range filtered {
 			if NumbersMatch(code, r.Number) {
 				matched = append(matched, r)
+			} else if len(editionFallback) == 0 && NumbersMatchEditionPrefix(code, r.Number) {
+				// Tier-2 fallback for FANZA/DMM Blu-ray/DVD edition prefixes (e.g. IAN-045 -> PRIAN-045)
+				// when no strict Tier-1 match exists anywhere.
+				prov := strings.ToUpper(strings.TrimSpace(r.Provider))
+				if prov == "FANZA" || prov == "DMM" || prov == "MGS" {
+					editionFallback = append(editionFallback, r)
+				}
 			}
 		}
 		if len(matched) > 0 {
 			return matched, nil
 		}
+	}
+	if len(editionFallback) > 0 {
+		return editionFallback, nil
 	}
 	if lastErr != nil {
 		return nil, lastErr

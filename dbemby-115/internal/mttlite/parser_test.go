@@ -233,3 +233,21 @@ func TestCleanFileNameUnicodeCaseFoldNoPanicOrHang(t *testing.T) {
 		t.Fatalf("expected SSIS-001 from Unicode case-fold filename, got %+v", parsed)
 	}
 }
+
+func TestNumbersMatchEditionPrefix(t *testing.T) {
+	if !NumbersMatchEditionPrefix("IAN-045", "PRIAN-045") {
+		t.Fatal("expected IAN-045 to match FANZA Blu-ray SKU PRIAN-045")
+	}
+	if !NumbersMatchEditionPrefix("PRIAN-045", "IAN-045") {
+		t.Fatal("expected PRIAN-045 to match IAN-045")
+	}
+	if NumbersMatchEditionPrefix("IAN-045", "IANF-045") {
+		t.Fatal("must NOT match unrelated studio suffix IANF-045")
+	}
+	if NumbersMatchEditionPrefix("RO-001", "PRRO-001") {
+		t.Fatal("must NOT match 2-letter base prefix RO-001")
+	}
+	if NumbersMatchEditionPrefix("IAN-045", "PRIAN-046") {
+		t.Fatal("must NOT match different number PRIAN-046")
+	}
+}

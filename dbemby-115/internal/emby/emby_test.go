@@ -675,4 +675,12 @@ func TestNormalizePosterForEmbyAndStoreStrmFilesPreservation(t *testing.T) {
 	if err != nil || len(names) != 3 || names[0] == names[1] || names[1] == names[2] {
 		t.Fatalf("expected 3 unique .strm names without collision, got names=%v err=%v", names, err)
 	}
+
+	// 7. inferImageReferer supplies correct Referer for JavDB/JavBus/DMM when omitted
+	if got := inferImageReferer("https://c0.jdbstatic.com/covers/zn/ZNvZ76.jpg", ""); got != "https://javdb.com/" {
+		t.Fatalf("expected javdb referer for jdbstatic, got %q", got)
+	}
+	if got := inferImageReferer("https://pics.dmm.co.jp/mono/movie/adult/n_1544prian045/n_1544prian045pl.jpg", ""); got != "https://www.dmm.co.jp/" {
+		t.Fatalf("expected dmm referer for pics.dmm.co.jp, got %q", got)
+	}
 }

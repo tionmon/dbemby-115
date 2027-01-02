@@ -612,6 +612,37 @@ func NumbersMatch(want, got string) bool {
 	return false
 }
 
+// NumbersMatchEditionPrefix matches Japanese retail edition prefixes used on FANZA/DMM DVD/Blu-ray SKUs
+// (e.g., JavDB "IAN-045" <-> FANZA "PRIAN-045", or BD/DVD/UHD prefixes) while strictly requiring
+// >= 3-letter base prefix and exact numeric match so unrelated studios like "IANF-045" never match.
+func NumbersMatchEditionPrefix(want, got string) bool {
+	nw := canonicalCompareKey(want)
+	ng := canonicalCompareKey(got)
+	if nw == "" || ng == "" {
+		return false
+	}
+	pw, dw := splitAlphaDigits(nw)
+	pg, dg := splitAlphaDigits(ng)
+	if pw == "" || dw == "" || pg == "" || dg == "" {
+		return false
+	}
+	if strings.TrimLeft(dw, "0") != strings.TrimLeft(dg, "0") {
+		return false
+	}
+	check := func(shortP, longP string) bool {
+		if len(shortP) < 3 || !strings.HasSuffix(longP, shortP) {
+			return false
+		}
+		switch strings.TrimSuffix(longP, shortP) {
+		case "PR", "BD", "DVD", "UHD":
+			return true
+		default:
+			return false
+		}
+	}
+	return check(pw, pg) || check(pg, pw)
+}
+
 // ---------- Metadata Text Sanitizers ----------
 
 // CleanTitle strips duplicate leading number, trailing actor names, CD suffixes,

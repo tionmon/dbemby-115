@@ -725,7 +725,7 @@ func (s *Service) FinalizeAfterPush(ctx context.Context, jobID, rawCode string, 
 		updateFn(jobID, "ready", itemID, embyURL, doneMsg)
 	}
 	if cfg.ExtractMediaInfo && itemID != "" && mediaInfoLabel == "" {
-		s.probeMediaInfoAsync(jobID, code, itemID, srvID, embyURL, cfg, updateFn)
+		s.probeMediaInfoAsync(jobID, code, itemID, srvID, embyURL, cfg, 0, updateFn)
 	}
 }
 
@@ -869,8 +869,14 @@ func (s *Service) IngestFromLibraryAsync(jobID, rawCode string, items []media.It
 		if onDone != nil {
 			onDone(true, "")
 		}
-		if cfg.ExtractMediaInfo && itemID != "" && mediaInfoLabel == "" {
-			s.probeMediaInfoAsync(jobID, code, itemID, srvID, embyURL, cfg, updateFn)
+		if cfg.ExtractMediaInfo && itemID != "" {
+			if mediaInfoLabel == "" {
+				s.probeMediaInfoAsync(jobID, code, itemID, srvID, embyURL, cfg, 0, updateFn)
+			} else if forceRescrape {
+				// On Emby 4.8, forceRescrape triggers an async LibraryMonitor reload of the updated NFO/artwork
+				// ~1s later which clears MediaStreams on existing .strm items. Wait 2.5s and re-probe so MediaInfo stays intact.
+				s.probeMediaInfoAsync(jobID, code, itemID, srvID, embyURL, cfg, 2500*time.Millisecond, updateFn)
+			}
 		}
 	}) {
 		if onDone != nil {
@@ -879,20 +885,63 @@ func (s *Service) IngestFromLibraryAsync(jobID, rawCode string, items []media.It
 	}
 }
 
+func (s *Service) invalidateCode302Cache(code string) {
+	if s.resolver == nil || s.mediaStore == nil || strings.TrimSpace(code) == "" {
+		return
+	}
+	for _, it := range s.mediaStore.LookupByCode(code) {
+		if pc := strings.TrimSpace(it.PickCode); pc != "" {
+			s.resolver.InvalidatePickCode(pc)
+		}
+	}
+}
+
 // probeMediaInfoAsync triggers Emby native PlaybackInfo in the background so video/audio codecs,
 // resolution, bitrate, and duration are persisted in Emby's DB before the user ever clicks Play!
-func (s *Service) probeMediaInfoAsync(jobID, code, itemID, serverID, embyURL string, cfg Config, updateFn JobStatusUpdater) {
+// On transient 115 CDN 403/timeout failures (e.g., right after file move/rename or concurrent MPV start),
+// it invalidates the cached 302 link and retries with short backoff (2s, 5s) so MediaInfo self-heals.
+func (s *Service) probeMediaInfoAsync(jobID, code, itemID, serverID, embyURL string, cfg Config, initialDelay time.Duration, updateFn JobStatusUpdater) {
 	s.startBG(func() {
+		if initialDelay > 0 {
+			timer := time.NewTimer(initialDelay)
+			select {
+			case <-s.stopCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
 		select {
 		case s.probeSem <- struct{}{}:
 			defer func() { <-s.probeSem }()
 		case <-s.stopCtx.Done():
 			return
 		}
-		ctx, cancel := context.WithTimeout(s.stopCtx, 25*time.Second)
-		defer cancel()
-		sum, err := s.client.ProbeMediaInfo(ctx, cfg.ServerURL, cfg.APIKey, itemID)
-		if err != nil {
+		retryDelays := []time.Duration{0, 2 * time.Second, 5 * time.Second}
+		var (
+			sum *MediaInfoSummary
+			err error
+		)
+		for attempt, wait := range retryDelays {
+			if wait > 0 {
+				s.invalidateCode302Cache(code)
+				timer := time.NewTimer(wait)
+				select {
+				case <-s.stopCtx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				log.Printf("EMBY MEDIAINFO %s (item=%s) | 已清 302 缓存，执行第 %d 次重试提取…", code, itemID, attempt)
+			}
+			ctx, cancel := context.WithTimeout(s.stopCtx, 25*time.Second)
+			sum, err = s.client.ProbeMediaInfo(ctx, cfg.ServerURL, cfg.APIKey, itemID)
+			cancel()
+			if err == nil && sum != nil && sum.Label() != "" {
+				break
+			}
+		}
+		if err != nil || sum == nil {
 			log.Printf("EMBY MEDIAINFO %s (item=%s) | WARN: %v", code, itemID, err)
 			return
 		}
@@ -984,6 +1033,21 @@ func (s *Service) ExtractMissingMediaInfo(ctx context.Context, limit int) (probe
 				pCtx, pCancel := context.WithTimeout(ctx, 25*time.Second)
 				sum, pErr := s.client.ProbeMediaInfo(pCtx, cfg.ServerURL, cfg.APIKey, m.ID)
 				pCancel()
+				if (pErr != nil || sum == nil) && ctx.Err() == nil {
+					if code := extractMovieCode(&m); code != "" {
+						s.invalidateCode302Cache(code)
+					}
+					timer := time.NewTimer(1500 * time.Millisecond)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+					pCtx2, pCancel2 := context.WithTimeout(ctx, 25*time.Second)
+					sum, pErr = s.client.ProbeMediaInfo(pCtx2, cfg.ServerURL, cfg.APIKey, m.ID)
+					pCancel2()
+				}
 				if pErr != nil || sum == nil {
 					resMu.Lock()
 					failed++

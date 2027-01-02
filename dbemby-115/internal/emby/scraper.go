@@ -591,6 +591,29 @@ func applySubstMap(list []string, subs map[string]string) []string {
 	return out
 }
 
+func inferImageReferer(rawURL, fallback string) string {
+	if clean := strings.TrimSpace(fallback); clean != "" {
+		return clean
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	switch {
+	case strings.Contains(host, "jdbstatic.com") || strings.Contains(host, "javdb"):
+		return "https://javdb.com/"
+	case strings.Contains(host, "javbus"):
+		return "https://www.javbus.com/"
+	case strings.Contains(host, "dmm.co.jp"):
+		return "https://www.dmm.co.jp/"
+	case strings.Contains(host, "mgstage.com"):
+		return "https://www.mgstage.com/"
+	default:
+		return ""
+	}
+}
+
 func (s *Service) downloadSafeImage(ctx context.Context, imgHC *http.Client, rawURL, referer string, minW, minH int) ([]byte, error) {
 	u := strings.TrimSpace(rawURL)
 	if u == "" {
@@ -600,9 +623,9 @@ func (s *Service) downloadSafeImage(ctx context.Context, imgHC *http.Client, raw
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-	if referer != "" {
-		req.Header.Set("Referer", referer)
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+	if effRef := inferImageReferer(u, referer); effRef != "" {
+		req.Header.Set("Referer", effRef)
 	}
 	resp, err := imgHC.Do(req)
 	if err != nil {
@@ -766,6 +789,18 @@ func (s *Service) writeWorkAssets(ctx context.Context, cfg Config, work *Scraped
 		if s.mtt != nil {
 			mtRT = s.mtt.Settings()
 			proxyURL = strings.TrimSpace(mtRT.ProxyURL)
+		}
+		// Fallback to configured standard forward proxy in trailer settings when MTT-Lite proxy is blank.
+		if proxyURL == "" && s.trailer != nil {
+			tn := s.trailer.NetworkConfig()
+			if cand := strings.TrimSpace(tn.ProxyURL); cand != "" && strings.TrimSpace(tn.ProxyToken) == "" {
+				if pu, pErr := url.Parse(cand); pErr == nil && pu != nil && (pu.Path == "" || pu.Path == "/") {
+					switch strings.ToLower(pu.Scheme) {
+					case "http", "https", "socks5", "socks5h":
+						proxyURL = cand
+					}
+				}
+			}
 		}
 		imgHC := s.getPooledImageClient(proxyURL)
 
@@ -1022,8 +1057,12 @@ func WriteSTRMFiles(strmLocalDir, rawCode string, items []media.Item, playBaseUR
 			fileName = code + ".mp4"
 		}
 		playURL := fmt.Sprintf("%s/p/%s/%s", baseURL, url.PathEscape(it.PickCode), url.PathEscape(fileName))
-		if err := writeFileAtomic(filepath.Join(dir, name), []byte(playURL+"\n"), 0o644); err != nil {
-			return dir, writtenNames, fmt.Errorf("写入 %s 失败: %w", name, err)
+		dstPath := filepath.Join(dir, name)
+		wantBytes := []byte(playURL + "\n")
+		if existing, rErr := os.ReadFile(dstPath); rErr != nil || !bytes.Equal(existing, wantBytes) {
+			if err := writeFileAtomic(dstPath, wantBytes, 0o644); err != nil {
+				return dir, writtenNames, fmt.Errorf("写入 %s 失败: %w", name, err)
+			}
 		}
 		writtenNames = append(writtenNames, name)
 		writtenSet[strings.ToLower(name)] = struct{}{}
