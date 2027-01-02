@@ -69,11 +69,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	allocMB, sysMB := readHeapMetrics()
 	embyEnabled := false
 	embyPublicURL := ""
+	embyAutoPlay := false
 	var embyStats any
 	if s.emby != nil {
 		ec := s.emby.Config()
 		embyEnabled = ec.IsReady()
 		embyPublicURL = ec.EffectivePublicURL()
+		embyAutoPlay = ec.AutoPlayOnIngest
 		embyStats = s.emby.Store().Stats()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -104,6 +106,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"playlogStats":        s.playlog.Stats(),
 		"embyEnabled":         embyEnabled,
 		"embyPublicUrl":       embyPublicURL,
+		"embyAutoPlay":        embyAutoPlay,
 		"embyStats":           embyStats,
 		"userscriptVersion":   scriptVer,
 	})

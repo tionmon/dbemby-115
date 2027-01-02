@@ -597,8 +597,23 @@ func (q *Queue) enqueueInternal(rawCode, magnet, root string, minSizeMB int64, a
 				}
 				existing.Logs = append(existing.Logs, "已关联并发 Emby 预刮削与 STRM 自动入库…")
 				existing.LatestLine = "已关联并发 Emby 预刮削与 STRM 自动入库…"
-				q.bumpRevLocked()
 				changed = true
+			}
+			if autoPlay && !existing.AutoPlay && (existing.Status == "queued" || existing.Status == "running") {
+				otherAuto := false
+				for _, o := range q.jobs {
+					if o.ID != existing.ID && (o.Status == "queued" || o.Status == "running") && o.AutoPlay {
+						otherAuto = true
+						break
+					}
+				}
+				if !otherAuto {
+					existing.AutoPlay = true
+					changed = true
+				}
+			}
+			if changed {
+				q.bumpRevLocked()
 			}
 			snap := cloneJob(existing)
 			rev := q.rev

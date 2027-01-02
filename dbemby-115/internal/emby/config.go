@@ -30,55 +30,58 @@ type Config struct {
 	StrmLocalDir string `json:"strmLocalDir"` // Host filesystem root where .strm/NFO/artwork are written
 	StrmEmbyPath string `json:"strmEmbyPath"` // Corresponding mount path inside Emby container (e.g. /strm)
 	PlayBaseURL  string `json:"playBaseUrl"`  // Base URL written inside .strm (e.g. http://192.168.1.164:11513)
-	WriteNFO     bool   `json:"writeNfo"`
-	WriteArtwork bool   `json:"writeArtwork"`
+	WriteNFO         bool   `json:"writeNfo"`
+	WriteArtwork     bool   `json:"writeArtwork"`
 	WriteTrailer     bool   `json:"writeTrailer"`
 	ExtractMediaInfo bool   `json:"extractMediaInfo"`
+	AutoPlayOnIngest bool   `json:"autoPlayOnIngest"`
 	MaxBackdrops     int    `json:"maxBackdrops"`
 	AutoSyncMTT      bool   `json:"autoSyncMtt"`
 }
 
 // ConfigPatch supports partial updates without accidentally wiping APIKey.
 type ConfigPatch struct {
-	Enabled      *bool   `json:"enabled"`
-	ServerURL    *string `json:"serverUrl"`
-	PublicURL    *string `json:"publicUrl"`
-	APIKey       *string `json:"apiKey"`
-	ClearAPIKey  bool    `json:"clearApiKey"`
-	ServerID     *string `json:"serverId"`
-	ServerName   *string `json:"serverName"`
-	LibraryID    *string `json:"libraryId"`
-	LibraryName  *string `json:"libraryName"`
-	StrmLocalDir *string `json:"strmLocalDir"`
-	StrmEmbyPath *string `json:"strmEmbyPath"`
-	PlayBaseURL  *string `json:"playBaseUrl"`
-	WriteNFO     *bool   `json:"writeNfo"`
-	WriteArtwork *bool   `json:"writeArtwork"`
+	Enabled          *bool   `json:"enabled"`
+	ServerURL        *string `json:"serverUrl"`
+	PublicURL        *string `json:"publicUrl"`
+	APIKey           *string `json:"apiKey"`
+	ClearAPIKey      bool    `json:"clearApiKey"`
+	ServerID         *string `json:"serverId"`
+	ServerName       *string `json:"serverName"`
+	LibraryID        *string `json:"libraryId"`
+	LibraryName      *string `json:"libraryName"`
+	StrmLocalDir     *string `json:"strmLocalDir"`
+	StrmEmbyPath     *string `json:"strmEmbyPath"`
+	PlayBaseURL      *string `json:"playBaseUrl"`
+	WriteNFO         *bool   `json:"writeNfo"`
+	WriteArtwork     *bool   `json:"writeArtwork"`
 	WriteTrailer     *bool   `json:"writeTrailer"`
 	ExtractMediaInfo *bool   `json:"extractMediaInfo"`
+	AutoPlayOnIngest *bool   `json:"autoPlayOnIngest"`
 	MaxBackdrops     *int    `json:"maxBackdrops"`
 	AutoSyncMTT      *bool   `json:"autoSyncMtt"`
 }
 
 // PublicView masks APIKey while exposing connection readiness for /admin and userscript.
 type PublicView struct {
-	Enabled      bool   `json:"enabled"`
-	Configured   bool   `json:"configured"`
-	ServerURL    string `json:"serverUrl"`
-	PublicURL    string `json:"publicUrl"`
-	APIKeySet    bool   `json:"apiKeySet"`
-	APIKeyMasked string `json:"apiKeyMasked,omitempty"`
-	ServerID     string `json:"serverId"`
-	ServerName   string `json:"serverName"`
-	LibraryID    string `json:"libraryId"`
-	LibraryName  string `json:"libraryName"`
-	StrmLocalDir string `json:"strmLocalDir"`
-	StrmEmbyPath string `json:"strmEmbyPath"`
-	PlayBaseURL  string `json:"playBaseUrl"`
-	WriteNFO     bool   `json:"writeNfo"`
-	WriteArtwork bool   `json:"writeArtwork"`
+	Enabled          bool   `json:"enabled"`
+	Configured       bool   `json:"configured"`
+	ServerURL        string `json:"serverUrl"`
+	PublicURL        string `json:"publicUrl"`
+	APIKeySet        bool   `json:"apiKeySet"`
+	APIKeyMasked     string `json:"apiKeyMasked,omitempty"`
+	ServerID         string `json:"serverId"`
+	ServerName       string `json:"serverName"`
+	LibraryID        string `json:"libraryId"`
+	LibraryName      string `json:"libraryName"`
+	StrmLocalDir     string `json:"strmLocalDir"`
+	StrmEmbyPath     string `json:"strmEmbyPath"`
+	PlayBaseURL      string `json:"playBaseUrl"`
+	WriteNFO         bool   `json:"writeNfo"`
+	WriteArtwork     bool   `json:"writeArtwork"`
 	WriteTrailer     bool   `json:"writeTrailer"`
 	ExtractMediaInfo bool   `json:"extractMediaInfo"`
+	AutoPlayOnIngest bool   `json:"autoPlayOnIngest"`
 	MaxBackdrops     int    `json:"maxBackdrops"`
 	AutoSyncMTT      bool   `json:"autoSyncMtt"`
 }
@@ -204,6 +207,7 @@ func (c Config) PublicView() PublicView {
 		WriteArtwork:     c.WriteArtwork,
 		WriteTrailer:     c.WriteTrailer,
 		ExtractMediaInfo: c.ExtractMediaInfo,
+		AutoPlayOnIngest: c.AutoPlayOnIngest,
 		MaxBackdrops:     c.MaxBackdrops,
 		AutoSyncMTT:      c.AutoSyncMTT,
 	}
@@ -341,6 +345,9 @@ func (m *ConfigManager) Update(patch ConfigPatch) (Config, error) {
 	}
 	if patch.ExtractMediaInfo != nil {
 		next.ExtractMediaInfo = *patch.ExtractMediaInfo
+	}
+	if patch.AutoPlayOnIngest != nil {
+		next.AutoPlayOnIngest = *patch.AutoPlayOnIngest
 	}
 	if patch.MaxBackdrops != nil {
 		next.MaxBackdrops = *patch.MaxBackdrops

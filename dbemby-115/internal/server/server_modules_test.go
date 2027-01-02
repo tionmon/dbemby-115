@@ -280,13 +280,13 @@ func TestServer_IntegratedAVScanAndMTTLiteRoutes(t *testing.T) {
 		t.Fatalf("expected 200 on /admin, got %d", rec.Code)
 	}
 	html := rec.Body.String()
-	for _, needle := range []string{`id="sec-avscan"`, `id="sec-mttlite"`, `id="sec-emby"`, `data-nav="avscan"`, `data-nav="mttlite"`, `data-nav="emby"`, `MTT 增强网关`, `mttCfgTitleTpl`, `mttCfgImgOverride`, `embyBootRunBtn`} {
+	for _, needle := range []string{`id="sec-avscan"`, `id="sec-mttlite"`, `id="sec-emby"`, `data-nav="avscan"`, `data-nav="mttlite"`, `data-nav="emby"`, `MTT 增强网关`, `mttCfgTitleTpl`, `mttCfgImgOverride`, `embyBootRunBtn`, `embyCfgAutoPlay`} {
 		if !strings.Contains(html, needle) {
 			t.Fatalf("expected /admin HTML to contain %s", needle)
 		}
 	}
 
-	// 8. Emby settings require auth; authorized GET succeeds & /health exposes embyEnabled/embyStats
+	// 8. Emby settings require auth; authorized GET/PUT succeeds & /health exposes embyEnabled/embyAutoPlay/embyStats
 	req = httptest.NewRequest(http.MethodGet, "/api/emby/settings", nil)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -300,10 +300,18 @@ func TestServer_IntegratedAVScanAndMTTLiteRoutes(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"strmLocalDir"`) {
 		t.Fatalf("expected 200 on /api/emby/settings with token, got %d: %s", rec.Code, rec.Body.String())
 	}
+	putEmbyReq := httptest.NewRequest(http.MethodPut, "/api/emby/settings", bytes.NewBufferString(`{"autoPlayOnIngest":true}`))
+	putEmbyReq.Header.Set("Authorization", "Bearer secret-token")
+	putEmbyReq.Header.Set("Content-Type", "application/json")
+	putEmbyRec := httptest.NewRecorder()
+	h.ServeHTTP(putEmbyRec, putEmbyReq)
+	if putEmbyRec.Code != http.StatusOK || !strings.Contains(putEmbyRec.Body.String(), `"autoPlayOnIngest":true`) {
+		t.Fatalf("expected 200 + autoPlayOnIngest=true on PUT /api/emby/settings, got %d: %s", putEmbyRec.Code, putEmbyRec.Body.String())
+	}
 	hReq := httptest.NewRequest(http.MethodGet, "/health", nil)
 	hRec := httptest.NewRecorder()
 	h.ServeHTTP(hRec, hReq)
-	if hRec.Code != http.StatusOK || !strings.Contains(hRec.Body.String(), `"embyEnabled"`) {
-		t.Fatalf("expected /health to include embyEnabled, got %d: %s", hRec.Code, hRec.Body.String())
+	if hRec.Code != http.StatusOK || !strings.Contains(hRec.Body.String(), `"embyEnabled"`) || !strings.Contains(hRec.Body.String(), `"embyAutoPlay":true`) {
+		t.Fatalf("expected /health to include embyEnabled and embyAutoPlay=true, got %d: %s", hRec.Code, hRec.Body.String())
 	}
 }

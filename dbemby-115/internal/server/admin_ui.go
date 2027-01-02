@@ -3239,6 +3239,7 @@ const adminHTML = `<!doctype html>
                 <label class="check-chip"><input id="embyCfgWriteArt" type="checkbox" checked /><span>并发下载封面与高清剧照</span></label>
                 <label class="check-chip"><input id="embyCfgWriteTr" type="checkbox" checked /><span>写入本地 trailers/trailer.strm</span></label>
                 <label class="check-chip"><input id="embyCfgMediaInfo" type="checkbox" checked /><span>入库后自动预提取 MediaInfo（秒起播）</span></label>
+                <label class="check-chip"><input id="embyCfgAutoPlay" type="checkbox" /><span>入库 Emby 时自动拉起播放器起播（115 落地即播 + 并发入库 Emby）</span></label>
                 <label class="check-chip"><input id="embyCfgSyncMtt" type="checkbox" checked /><span>自动同步地址/Key 到 MTT</span></label>
                 <div class="row" style="gap:6px">
                   <span class="sub">剧照上限</span>
@@ -7623,6 +7624,7 @@ const adminHTML = `<!doctype html>
       $("embyCfgWriteArt").checked = s.writeArtwork !== false;
       $("embyCfgWriteTr").checked = s.writeTrailer !== false;
       $("embyCfgMediaInfo").checked = s.extractMediaInfo !== false;
+      $("embyCfgAutoPlay").checked = Boolean(s.autoPlayOnIngest);
       $("embyCfgSyncMtt").checked = s.autoSyncMtt !== false;
       $("embyCfgMaxBd").value = s.maxBackdrops ?? 6;
       if (!$("embyBootLocalDir").value && s.strmLocalDir) $("embyBootLocalDir").value = s.strmLocalDir;
@@ -7649,6 +7651,7 @@ const adminHTML = `<!doctype html>
           writeArtwork: $("embyCfgWriteArt").checked,
           writeTrailer: $("embyCfgWriteTr").checked,
           extractMediaInfo: $("embyCfgMediaInfo").checked,
+          autoPlayOnIngest: $("embyCfgAutoPlay").checked,
           autoSyncMtt: $("embyCfgSyncMtt").checked,
           maxBackdrops: parseNumOr($("embyCfgMaxBd").value, 6),
         };

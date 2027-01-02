@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavDB 助手（预告 / VR / 短评 / 115 / Emby）
 // @namespace    https://github.com/tionmon/dbemby
-// @version      1.8.8
+// @version      1.8.9
 // @description  JavDB 作品页与列表页增强：Emby 一键并发预刮削与 STRM 极速入库、详情页自动预热、全屏沉浸海报墙、自定义列表卡片与过滤、外挂字幕 115 直传、演员百科与跨设备收藏屏蔽、4 站稳定磁力聚合、预告片/VR、标题翻译与 302 极速起播。
 // @author       tionmon
 // @match        https://javdb.com/*
@@ -500,6 +500,7 @@
     vrPlayerScheme: "",
     playerMultiWindow: true,
     playMissingBehavior: "manual",
+    embyAutoPlay: "",
     trailerPrefetch: true,
     translateMode: "",
     magnetAutoSearch: "",
@@ -530,8 +531,9 @@
     translateMode: "click",
     translateProvider: "google",
     translateTargetLang: "zh-CN",
-    embyEnabled: false,
+    embyEnabled: typeof GM_getValue === "function" ? Boolean(GM_getValue("dbemby_server_emby_enabled", false)) : false,
     embyPublicUrl: "",
+    embyAutoPlay: typeof GM_getValue === "function" ? Boolean(GM_getValue("dbemby_server_emby_auto_play", false)) : false,
     loaded: false,
     at: 0,
   };
@@ -564,6 +566,11 @@
   }
 
   function normalizeMagnetAutoPref(value) {
+    const v = String(value || "").trim().toLowerCase();
+    return ["on", "off"].includes(v) ? v : "";
+  }
+
+  function normalizeEmbyAutoPlayPref(value) {
     const v = String(value || "").trim().toLowerCase();
     return ["on", "off"].includes(v) ? v : "";
   }
@@ -601,6 +608,13 @@
     if (c.magnetAutoSearch === "on") return true;
     if (c.magnetAutoSearch === "off") return false;
     return Boolean(serverRuntimeMeta.magnetAutoSearch);
+  }
+
+  function effectiveEmbyAutoPlay(cfg = null) {
+    const c = cfg || getConfig();
+    if (c.embyAutoPlay === "on") return true;
+    if (c.embyAutoPlay === "off") return false;
+    return Boolean(serverRuntimeMeta.embyAutoPlay);
   }
 
   let cachedConfigSnapshot = null;
@@ -647,6 +661,7 @@
       vrPlayerScheme: normalizeVrPlayerScheme(GM_getValue("dbemby_vr_player_scheme", DEFAULT_CONFIG.vrPlayerScheme)),
       playerMultiWindow,
       playMissingBehavior: normalizePlayMissingBehavior(GM_getValue("dbemby_play_missing_behavior", DEFAULT_CONFIG.playMissingBehavior)),
+      embyAutoPlay: normalizeEmbyAutoPlayPref(GM_getValue("dbemby_emby_auto_play", DEFAULT_CONFIG.embyAutoPlay)),
       trailerPrefetch: GM_getValue("dbemby_trailer_prefetch", DEFAULT_CONFIG.trailerPrefetch) !== false,
       translateMode: normalizeTranslateModePref(GM_getValue("dbemby_translate_mode", DEFAULT_CONFIG.translateMode)),
       magnetAutoSearch: normalizeMagnetAutoPref(GM_getValue("dbemby_magnet_auto_search", DEFAULT_CONFIG.magnetAutoSearch)),
@@ -690,6 +705,9 @@
     }
     if (config.playMissingBehavior !== undefined) {
       GM_setValue("dbemby_play_missing_behavior", normalizePlayMissingBehavior(config.playMissingBehavior));
+    }
+    if (config.embyAutoPlay !== undefined) {
+      GM_setValue("dbemby_emby_auto_play", normalizeEmbyAutoPlayPref(config.embyAutoPlay));
     }
     if (config.trailerPrefetch !== undefined) {
       GM_setValue("dbemby_trailer_prefetch", Boolean(config.trailerPrefetch));
@@ -955,12 +973,20 @@
     }
     if (typeof data.embyEnabled === "boolean") {
       serverRuntimeMeta.embyEnabled = data.embyEnabled;
+      try { GM_setValue("dbemby_server_emby_enabled", data.embyEnabled); } catch (_) {}
     }
     if (typeof data.embyPublicUrl === "string") {
       serverRuntimeMeta.embyPublicUrl = data.embyPublicUrl.trim();
     }
+    if (typeof data.embyAutoPlay === "boolean") {
+      serverRuntimeMeta.embyAutoPlay = data.embyAutoPlay;
+      try { GM_setValue("dbemby_server_emby_auto_play", data.embyAutoPlay); } catch (_) {}
+    }
     serverRuntimeMeta.loaded = true;
     serverRuntimeMeta.at = Date.now();
+    if (typeof refreshTrackedEmbyButtonTitles === "function") {
+      refreshTrackedEmbyButtonTitles();
+    }
   }
 
   let serverMetaInFlight = null;
@@ -3448,6 +3474,16 @@
       background: var(--dbemby-primary-hover) !important;
       border-color: var(--dbemby-primary-hover) !important;
       color: var(--dbemby-primary-fg) !important;
+    }
+    .dbemby-mag-act.is-emby {
+      background: rgba(82, 181, 75, 0.12) !important;
+      border-color: rgba(82, 181, 75, 0.42) !important;
+      color: #2f8b28 !important;
+    }
+    .dbemby-mag-act.is-emby:hover {
+      background: #52b54b !important;
+      border-color: #52b54b !important;
+      color: #ffffff !important;
     }
     .dbemby-mag-act.is-ghost {
       border-color: transparent !important;
@@ -6429,6 +6465,9 @@
       field("VR / 3D 播放器", vrPlayerSchemeSelect),
     );
 
+    const behaviorGrid = document.createElement("div");
+    behaviorGrid.className = "dbemby-form-grid";
+
     const missingBehaviorSelect = document.createElement("select");
     missingBehaviorSelect.className = "dbemby-select";
     for (const [val, label] of [
@@ -6441,6 +6480,25 @@
       if (config.playMissingBehavior === val) opt.selected = true;
       missingBehaviorSelect.append(opt);
     }
+
+    const embyAutoPlaySelect = document.createElement("select");
+    embyAutoPlaySelect.className = "dbemby-select";
+    for (const [val, label] of [
+      ["", `跟随服务端（当前：${serverRuntimeMeta.embyAutoPlay ? "开启" : "关闭"}）`],
+      ["on", "开启（115 落地即播 + 并发入库 Emby）"],
+      ["off", "关闭（仅静默入库 115 + Emby）"],
+    ]) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = label;
+      if (config.embyAutoPlay === val) opt.selected = true;
+      embyAutoPlaySelect.append(opt);
+    }
+
+    behaviorGrid.append(
+      field("未入库点击正片时", missingBehaviorSelect),
+      field("入库 Emby 时自动起播", embyAutoPlaySelect),
+    );
 
     const extraGrid = document.createElement("div");
     extraGrid.className = "dbemby-form-grid";
@@ -6503,7 +6561,7 @@
       prefDivider,
       prefSection,
       playerGrid,
-      field("未入库点击正片时", missingBehaviorSelect),
+      behaviorGrid,
       extraGrid,
       multiWindowToggle.row,
       prefetchToggle.row,
@@ -6563,6 +6621,7 @@
         vrPlayerScheme: vrPlayerSchemeSelect.value,
         playerMultiWindow: multiWindowToggle.input.checked,
         playMissingBehavior: missingBehaviorSelect.value,
+        embyAutoPlay: embyAutoPlaySelect.value,
         trailerPrefetch: prefetchToggle.input.checked,
         translateMode: translateModeSelect.value,
         magnetAutoSearch: magnetAutoSelect.value,
@@ -6580,6 +6639,7 @@
         }).catch(() => {});
       }
       refreshCurrentPagePlayIndicators(true);
+      refreshTrackedEmbyButtonTitles();
       syncTitleTranslations(true);
       setStatus("已保存", "success");
       showToast("设置已保存");
@@ -7458,9 +7518,15 @@
       codeWrap.title = job.code;
     } else if (job.status === "done") {
       card.classList.add("is-done");
-      badge.classList.add("is-done");
-      badge.textContent = job.elapsedSec ? `完成 ${job.elapsedSec}s` : "已完成";
-      codeWrap.title = `已完成${job.elapsedSec ? `（${job.elapsedSec}s）` : ""} · 点击展开或收起日志`;
+      if (isEmbySyncPending(job)) {
+        badge.classList.add("is-running");
+        badge.textContent = job.launchedEarly ? "已起播 · Emby 入库中" : "Emby 入库中";
+        codeWrap.title = "115 已完成，Emby 正在写入 STRM 与精准扫库…";
+      } else {
+        badge.classList.add("is-done");
+        badge.textContent = job.elapsedSec ? `完成 ${job.elapsedSec}s` : "已完成";
+        codeWrap.title = `已完成${job.elapsedSec ? `（${job.elapsedSec}s）` : ""} · 点击展开或收起日志`;
+      }
     } else if (job.status === "suspended") {
       card.classList.add("is-suspended");
       badge.classList.add("is-suspended");
@@ -7613,6 +7679,9 @@
             context: job.context || { code: job.code, movieId: job.movieId },
             magnets: [],
             autoPlayAfterPush: job.autoPlay,
+            embySync: Boolean(job.embySync),
+            hints: job.hints || null,
+            forceRescrape: Boolean(job.forceRescrape),
             notice: `未自动检测到 ${job.code} 的磁力链接，请手动粘贴后开始推送。`,
           });
         });
@@ -8891,11 +8960,31 @@
       button.classList.remove("is-in-emby");
       const lib = getCachedPlayRecord(code);
       const inLib = Boolean(lib && lib.found && lib.record);
-      button.title = inLib
-        ? `已在 115 库 · 点击 2 秒生成 STRM 并并发刮削入库 Emby`
-        : `一键并发入库 115 + MTT 预刮削 + 生成 STRM 入库 Emby`;
+      const embyAuto = effectiveEmbyAutoPlay();
+      const playerName = getPlayerLabelFor(code, lib && lib.record ? lib.record : null);
+      if (inLib) {
+        button.title = embyAuto
+          ? `已在 115 库 · 点击立即用 ${playerName} 开播并并发生成 STRM 入库 Emby`
+          : `已在 115 库 · 点击 2 秒生成 STRM 并并发刮削入库 Emby`;
+      } else {
+        button.title = embyAuto
+          ? `一键并发入库 115（落地即用 ${playerName} 起播）+ 并发刮削入库 Emby`
+          : `一键并发入库 115 + MTT 预刮削 + 生成 STRM 入库 Emby`;
+      }
       if (isDock) {
         button.innerHTML = `${UI_ICONS.emby}<span>Emby</span>`;
+      }
+    }
+  }
+
+  function refreshTrackedEmbyButtonTitles() {
+    for (const set of trackedEmbyButtons.values()) {
+      for (const item of [...set]) {
+        if (!item.button.isConnected) {
+          set.delete(item);
+          continue;
+        }
+        applyEmbyButtonState(item.button, item.code, getCachedEmbyStatus(item.code), item.isDock);
       }
     }
   }
@@ -9019,6 +9108,11 @@
       return;
     }
     const forceRescrape = Boolean(event && event.shiftKey);
+    if (!cfg.embyAutoPlay && !serverRuntimeMeta.loaded) {
+      await refreshServerMeta(base).catch(() => {});
+    }
+    const shouldAutoPlay = effectiveEmbyAutoPlay(cfg);
+    const playerName = getPlayerLabelFor(targetCode, null, "", cfg);
 
     // 1. Fast-path: already in Emby (unless user held Shift to force re-scrape)
     const cachedEmby = getCachedEmbyStatus(targetCode);
@@ -9071,6 +9165,14 @@
 
     // 3. Case A: Already in 115 library -> direct fast STRM + concurrent MTT scrape (no magnet needed!)
     if (playEntry && playEntry.found && playEntry.record) {
+      if (shouldAutoPlay) {
+        const rec = playEntry.record;
+        const playUrl = rec.isMultiPart && rec.m3uUrl ? rec.m3uUrl : rec.shortUrl;
+        if (playUrl) {
+          const scheme = resolvePlayerScheme(targetCode, rec, rec.items?.[0]?.fileName || targetCode, cfg);
+          launchExternalPlayer(playUrl, scheme, targetCode, { cancelOtherAutoPlay: true, code: targetCode });
+        }
+      }
       enqueuePushJob({
         code: targetCode,
         embySync: true,
@@ -9078,22 +9180,27 @@
         hints,
         forceRescrape,
         context: context || { code: targetCode },
-        initialNote: "已在 115 库，并发生成 Emby STRM + MTT 预刮削并扫库…",
+        initialNote: shouldAutoPlay
+          ? `已在 115 库，已拉起 ${getPlayerLabelFor(targetCode, playEntry.record, "", cfg)} 开播并并发入库 Emby…`
+          : "已在 115 库，并发生成 Emby STRM + MTT 预刮削并扫库…",
       });
       return;
     }
 
-    // 4. Case B: Neither in 115 nor in Emby -> parallel 115 push + Emby MTT pre-scrape!
+    // 4. Case B: Neither in 115 nor in Emby -> parallel 115 push (+ optional auto-play) + Emby MTT pre-scrape!
     if (cfg.playMissingBehavior === "auto") {
       if (context && context.movieId) {
         enqueuePushJob({
           code: targetCode,
           movieId: context.movieId,
+          autoPlay: shouldAutoPlay,
           embySync: true,
           hints,
           forceRescrape,
           context,
-          initialNote: "多线程并发：自动选种推送 115 + Emby 预刮削与预告片同步启动…",
+          initialNote: shouldAutoPlay
+            ? `多线程并发：自动选种推送 115（落地即用 ${playerName} 起播）+ Emby 预刮削同步启动…`
+            : "多线程并发：自动选种推送 115 + Emby 预刮削与预告片同步启动…",
         });
         return;
       }
@@ -9103,11 +9210,14 @@
         enqueuePushJob({
           code: targetCode,
           magnet: magnets[idx].url,
+          autoPlay: shouldAutoPlay,
           embySync: true,
           hints,
           forceRescrape,
           context: { code: targetCode },
-          initialNote: `并发入库 Emby（自动优选：${magnets[idx].name}）`,
+          initialNote: shouldAutoPlay
+            ? `并发入库 Emby 并自动起播（优选：${magnets[idx].name}）`
+            : `并发入库 Emby（自动优选：${magnets[idx].name}）`,
         });
         return;
       }
@@ -9157,12 +9267,15 @@
     open115Modal({
       context: context || { code: targetCode },
       magnets,
+      autoPlayAfterPush: shouldAutoPlay,
       embySync: true,
       hints,
       forceRescrape,
       notice: fetchError
-        ? `未能自动读取磁力链接（${fetchError}）；请粘贴链接，点击开始后将并行执行 115 离线与 Emby 预刮削入库。`
-        : "选择资源后点击开始：服务端将多线程并发执行 MTT 预刮削（NFO/封面/预告片）与 115 离线，落地即写 STRM 并秒扫入库 Emby。",
+        ? `未能自动读取磁力链接（${fetchError}）；请粘贴链接，点击开始后将并行执行 115 离线与 Emby 预刮削入库${shouldAutoPlay ? `并自动拉起 ${playerName} 起播` : ""}。`
+        : shouldAutoPlay
+          ? `选择资源后点击开始：115 离线落地即用 ${playerName} 自动起播，同时多线程并发完成 Emby 预刮削、写 STRM 与精准扫库。`
+          : "选择资源后点击开始：服务端将多线程并发执行 MTT 预刮削（NFO/封面/预告片）与 115 离线，落地即写 STRM 并秒扫入库 Emby。",
     });
   }
 
@@ -9548,6 +9661,39 @@
     });
 
     left.append(pushPlayBtn, pushOnlyBtn);
+
+    if (serverRuntimeMeta.embyEnabled) {
+      const embyBtn = document.createElement("button");
+      embyBtn.type = "button";
+      embyBtn.className = "dbemby-mag-act is-emby";
+      const embyAuto = effectiveEmbyAutoPlay();
+      embyBtn.title = embyAuto
+        ? `直推此链接至 115，落地即用 ${playerName} 自动起播 + 并发入库 Emby`
+        : "直推此链接至 115 并并发入库 Emby（可在设置中开启自动起播）";
+      embyBtn.innerHTML = `${UI_ICONS.emby}<span>Emby</span>`;
+      embyBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const c = targetCode || getPageCode();
+        if (!c) {
+          showToast("未识别到当前作品番号", "error");
+          return;
+        }
+        const auto = effectiveEmbyAutoPlay();
+        enqueuePushJob({
+          code: c,
+          magnet: url,
+          autoPlay: auto,
+          embySync: true,
+          hints: getMovieId() ? extractDetailPageHints() : null,
+          context: { code: c },
+          initialNote: auto
+            ? `直推 115 并播 + 并发入库 Emby：${title || linkName(url) || c}`
+            : `直推 115 + 并发入库 Emby：${title || linkName(url) || c}`,
+        });
+      });
+      left.append(embyBtn);
+    }
 
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
@@ -10049,7 +10195,35 @@
           }, 1500);
         });
 
-        actions.append(pushPlayBtn, pushOnlyBtn, copyBtn);
+        actions.append(pushPlayBtn, pushOnlyBtn);
+        if (serverRuntimeMeta.embyEnabled) {
+          const embyBtn = document.createElement("button");
+          embyBtn.type = "button";
+          embyBtn.className = "dbemby-mag-act is-emby";
+          const embyAuto = effectiveEmbyAutoPlay();
+          embyBtn.title = embyAuto
+            ? `直推至 115，落地即用 ${playerName} 自动起播 + 并发入库 Emby`
+            : "直推至 115 并并发入库 Emby（可在设置中开启自动起播）";
+          embyBtn.innerHTML = `${UI_ICONS.emby}<span>Emby</span>`;
+          embyBtn.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const auto = effectiveEmbyAutoPlay();
+            enqueuePushJob({
+              code,
+              magnet: item.maglink,
+              autoPlay: auto,
+              embySync: true,
+              hints: getMovieId() ? extractDetailPageHints() : null,
+              context: { code },
+              initialNote: auto
+                ? `直推 115 并播 + 并发入库 Emby：${item.title || code}`
+                : `直推 115 + 并发入库 Emby：${item.title || code}`,
+            });
+          });
+          actions.append(embyBtn);
+        }
+        actions.append(copyBtn);
         card.append(main, actions);
         frag.append(card);
       }
