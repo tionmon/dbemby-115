@@ -322,8 +322,8 @@ func TestServer_Play302CacheAndMCPCompat(t *testing.T) {
 		t.Fatalf("long-poll timed out without waking on enqueue")
 	}
 
-	// 12. Runtime Settings GET/PUT hot-updates /health & masks proxy/openai keys (including independent VR player, multi-window, translation, magnetAutoSearch, root traversal protection, and minSizeMb=0!)
-	putSetReq, _ := http.NewRequest("PUT", ts.URL+"/api/settings", bytes.NewBufferString(`{"root":"../evil/path","minSizeMb":0,"trailerProxyUrl":"https://proxy.test","trailerProxyToken":"super-secret","trailerProxyVideo":true,"adminPlayerScheme":"mpv-handler","adminVrPlayerScheme":"potplayer","playerMultiWindow":false,"magnetAutoSearch":true,"translateMode":"auto","translateProvider":"openai","translateTargetLang":"zh-TW","openaiBaseUrl":"https://api.example.test/v1","openaiApiKey":"sk-secret-xyz","openaiModel":"gpt-4o-mini"}`))
+	// 12. Runtime Settings GET/PUT hot-updates /health & masks proxy/openai keys (including independent VR player, multi-window, translation, magnetAutoSearch, magnetPriorityRules, root traversal protection, and minSizeMb=0!)
+	putSetReq, _ := http.NewRequest("PUT", ts.URL+"/api/settings", bytes.NewBufferString(`{"root":"../evil/path","minSizeMb":0,"trailerProxyUrl":"https://proxy.test","trailerProxyToken":"super-secret","trailerProxyVideo":true,"adminPlayerScheme":"mpv-handler","adminVrPlayerScheme":"potplayer","playerMultiWindow":false,"magnetAutoSearch":true,"magnetPriorityRules":[{"type":"keyword","value":"LTX"},{"type":"size_desc"}],"translateMode":"auto","translateProvider":"openai","translateTargetLang":"zh-TW","openaiBaseUrl":"https://api.example.test/v1","openaiApiKey":"sk-secret-xyz","openaiModel":"gpt-4o-mini"}`))
 	putSetReq.Header.Set("Content-Type", "application/json")
 	putSetReq.Header.Set("Authorization", "Bearer secret-token")
 	rSet, err := http.DefaultClient.Do(putSetReq)
@@ -335,7 +335,8 @@ func TestServer_Play302CacheAndMCPCompat(t *testing.T) {
 	rSet.Body.Close()
 	setMap, _ := setOut["settings"].(map[string]any)
 	// "../evil/path" must be rejected and safely fall back to default "nsfw/dbemby"; minSizeMb=0 must be preserved; secrets must be masked!
-	if setMap["root"] != "nsfw/dbemby" || setMap["minSizeMb"] != float64(0) || setMap["adminVrPlayerScheme"] != "potplayer" || setMap["playerMultiWindow"] != false || setMap["magnetAutoSearch"] != true || setMap["translateMode"] != "auto" || setMap["translateProvider"] != "openai" || setMap["translateTargetLang"] != "zh-TW" || setMap["trailerProxyTokenSet"] != true || setMap["trailerProxyToken"] != nil || setMap["openaiApiKeySet"] != true || setMap["openaiApiKey"] != nil {
+	prioList, _ := setMap["magnetPriorityRules"].([]any)
+	if len(prioList) != 2 || setMap["root"] != "nsfw/dbemby" || setMap["minSizeMb"] != float64(0) || setMap["adminVrPlayerScheme"] != "potplayer" || setMap["playerMultiWindow"] != false || setMap["magnetAutoSearch"] != true || setMap["translateMode"] != "auto" || setMap["translateProvider"] != "openai" || setMap["translateTargetLang"] != "zh-TW" || setMap["trailerProxyTokenSet"] != true || setMap["trailerProxyToken"] != nil || setMap["openaiApiKeySet"] != true || setMap["openaiApiKey"] != nil {
 		t.Fatalf("unexpected settings response: %+v", setOut)
 	}
 
@@ -346,8 +347,9 @@ func TestServer_Play302CacheAndMCPCompat(t *testing.T) {
 	var healthOut map[string]any
 	_ = json.NewDecoder(rHealth.Body).Decode(&healthOut)
 	rHealth.Body.Close()
-	if healthOut["root"] != "nsfw/dbemby" || healthOut["minSizeMb"] != float64(0) || healthOut["adminVrPlayerScheme"] != "potplayer" || healthOut["playerMultiWindow"] != false || healthOut["magnetAutoSearch"] != true || healthOut["translateMode"] != "auto" || healthOut["translateProvider"] != "openai" || healthOut["userscriptVersion"] != server.Version {
-		t.Fatalf("expected updated settings & userscriptVersion=%s in /health, got %+v", server.Version, healthOut)
+	hPrio, _ := healthOut["magnetPriorityRules"].([]any)
+	if len(hPrio) != 2 || healthOut["root"] != "nsfw/dbemby" || healthOut["minSizeMb"] != float64(0) || healthOut["adminVrPlayerScheme"] != "potplayer" || healthOut["playerMultiWindow"] != false || healthOut["magnetAutoSearch"] != true || healthOut["translateMode"] != "auto" || healthOut["translateProvider"] != "openai" || healthOut["userscriptVersion"] != server.Version {
+		t.Fatalf("expected updated settings & magnetPriorityRules & userscriptVersion=%s in /health, got %+v", server.Version, healthOut)
 	}
 
 	// 13. Userscript hosting returns current version with JS content-type + ETag + pre-compressed gzip

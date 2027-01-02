@@ -98,6 +98,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"adminVrPlayerScheme": cur.AdminVRPlayerScheme,
 		"playerMultiWindow":   cur.PlayerMultiWindow,
 		"magnetAutoSearch":    cur.MagnetAutoSearch,
+		"magnetPriorityRules": cur.MagnetPriorityRules,
 		"translateMode":       cur.TranslateMode,
 		"translateProvider":   cur.TranslateProvider,
 		"translateTargetLang": cur.TranslateTargetLang,

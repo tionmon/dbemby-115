@@ -637,6 +637,46 @@ const adminHTML = `<!doctype html>
     .actor-chip-del:hover { opacity: 1; background: rgba(0, 0, 0, 0.08); }
     .actor-empty { font-size: 12px; color: var(--subtle); }
 
+    /* Magnet Auto-Select Priority Rules */
+    .prio-rule-list { display: flex; flex-direction: column; gap: 8px; }
+    .prio-rule-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      flex-wrap: wrap;
+    }
+    .prio-rank {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 28px;
+      height: 24px;
+      padding: 0 7px;
+      border-radius: 999px;
+      background: var(--primary);
+      color: var(--primary-fg);
+      font-size: 11.5px;
+      font-weight: 600;
+      font-family: var(--mono);
+      flex: none;
+    }
+    .prio-rule-row select { flex: 0 1 220px; min-width: 170px; }
+    .prio-rule-row input { flex: 1 1 180px; min-width: 150px; }
+    .prio-rule-acts { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
+    .prio-presets { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+    .prio-empty {
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 1px dashed var(--border-strong);
+      background: var(--surface);
+      font-size: 12.5px;
+      color: var(--subtle);
+    }
+
     /* Media Library Card Gallery (JavDB-inspired on StorageUI tokens) */
     .content.is-wide, .header-inner.is-wide { max-width: 1420px; }
     .gal-toolbar {
@@ -2427,6 +2467,32 @@ const adminHTML = `<!doctype html>
             </div>
           </div>
 
+          <!-- Magnet Auto-Select Priority Rules Card -->
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>一键入库磁力优先级规则（115 / Emby 共用）</h2>
+                <div class="sub" style="margin-top:2px">从上到下依次筛选：同分自动进入下一优先级；始终自动避开纯字幕与低于阈值的样本。进入详情页预热即锁定最优磁力，点击马上推送。</div>
+              </div>
+              <span id="magnetPrioCountPill" class="pill mono">0 条规则</span>
+            </div>
+            <div id="magnetPrioList" class="prio-rule-list"></div>
+            <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+              <div class="prio-presets">
+                <span class="sub">快捷预设：</span>
+                <button type="button" class="btn btn-sm" data-prio-preset="ltx_size">LTX → 体积大</button>
+                <button type="button" class="btn btn-sm" data-prio-preset="ltx_sub_size">LTX → 中字 → 体积大</button>
+                <button type="button" class="btn btn-sm" data-prio-preset="sub_hd_size">中字 → 高清 → 体积大</button>
+                <button type="button" class="btn btn-sm" data-prio-preset="vr_8k_size">8K → VR → 体积大</button>
+                <button type="button" class="btn btn-sm btn-subtle" data-prio-preset="clear">清空</button>
+              </div>
+              <div class="row">
+                <button id="addMagnetPrioBtn" type="button" class="btn btn-sm">+ 添加优先级</button>
+                <button id="saveMagnetPrioBtn" type="button" class="btn btn-primary">保存优先级规则</button>
+              </div>
+            </div>
+          </div>
+
           <!-- Title Translation Card -->
           <div class="card">
             <div class="card-head">
@@ -3755,6 +3821,10 @@ const adminHTML = `<!doctype html>
         $("cfgAdminVrPlayer").value = s.adminVrPlayerScheme || "";
         $("cfgMultiWindow").checked = s.playerMultiWindow !== false;
         $("cfgMagnetAutoSearch").checked = Boolean(s.magnetAutoSearch);
+        magnetPrioRulesState = Array.isArray(s.magnetPriorityRules)
+          ? s.magnetPriorityRules.map((r) => ({ type: String(r.type || ""), value: String(r.value || "") }))
+          : [];
+        renderMagnetPrioRules();
         adminPlayerScheme = s.adminPlayerScheme || "mpv";
         adminVrPlayerScheme = s.adminVrPlayerScheme || "";
         playerMultiWindow = s.playerMultiWindow !== false;
@@ -4335,6 +4405,183 @@ const adminHTML = `<!doctype html>
       $("cfgTrailerToken").value = "";
       $("cfgTrailerToken").placeholder = "保存后将清除已存 Token";
       $("clearProxyTokenBtn").hidden = true;
+    };
+
+    const MAGNET_PRIO_OPTIONS = [
+      ["keyword", "含关键词（不区分大小写）"],
+      ["exclude_keyword", "避开关键词（不区分大小写）"],
+      ["subtitle", "含中文字幕"],
+      ["uncensored", "无码 / 破解"],
+      ["hd", "高清（1080P / 4K / 8K）"],
+      ["vr", "VR / 8KVR"],
+      ["size_desc", "文件体积较大优先"],
+      ["size_asc", "文件体积较小优先"],
+      ["date_desc", "发布日期较新优先"],
+      ["sources_desc", "多站命中数优先"],
+      ["native_first", "JavDB 原生链接优先"],
+    ];
+    let magnetPrioRulesState = [
+      { type: "subtitle", value: "" },
+      { type: "hd", value: "" },
+      { type: "size_desc", value: "" },
+    ];
+
+    function renderMagnetPrioRules() {
+      const host = $("magnetPrioList");
+      if (!host) return;
+      host.textContent = "";
+      $("magnetPrioCountPill").textContent = magnetPrioRulesState.length + " 条规则";
+      if (!magnetPrioRulesState.length) {
+        const empty = document.createElement("div");
+        empty.className = "prio-empty";
+        empty.textContent = "未配置优先级规则（将按页面默认顺序选择首个有效视频链接）。点击下方预设或「+ 添加优先级」开始配置。";
+        host.append(empty);
+        return;
+      }
+      magnetPrioRulesState.forEach((rule, idx) => {
+        const row = document.createElement("div");
+        row.className = "prio-rule-row";
+
+        const rank = document.createElement("span");
+        rank.className = "prio-rank";
+        rank.textContent = "#" + (idx + 1);
+
+        const sel = document.createElement("select");
+        MAGNET_PRIO_OPTIONS.forEach(([val, label]) => {
+          const opt = document.createElement("option");
+          opt.value = val;
+          opt.textContent = label;
+          if (rule.type === val) opt.selected = true;
+          sel.append(opt);
+        });
+
+        const kwInput = document.createElement("input");
+        kwInput.className = "mono";
+        kwInput.value = rule.value || "";
+        kwInput.placeholder = rule.type === "exclude_keyword" ? "多个关键词用逗号分隔，如 sample,480p" : "多个关键词用逗号分隔（任一命中即可），如 LTX";
+        kwInput.hidden = rule.type !== "keyword" && rule.type !== "exclude_keyword";
+
+        sel.onchange = () => {
+          magnetPrioRulesState[idx].type = sel.value;
+          const needsKw = sel.value === "keyword" || sel.value === "exclude_keyword";
+          if (!needsKw) magnetPrioRulesState[idx].value = "";
+          kwInput.hidden = !needsKw;
+          kwInput.placeholder = sel.value === "exclude_keyword" ? "多个关键词用逗号分隔，如 sample,480p" : "多个关键词用逗号分隔（任一命中即可），如 LTX";
+          if (needsKw) kwInput.focus();
+        };
+        kwInput.oninput = () => {
+          magnetPrioRulesState[idx].value = kwInput.value;
+        };
+
+        const acts = document.createElement("div");
+        acts.className = "prio-rule-acts";
+        const upBtn = document.createElement("button");
+        upBtn.type = "button";
+        upBtn.className = "btn btn-sm";
+        upBtn.textContent = "↑";
+        upBtn.title = "上移提高优先级";
+        upBtn.disabled = idx === 0;
+        upBtn.onclick = () => {
+          if (idx <= 0) return;
+          const tmp = magnetPrioRulesState[idx - 1];
+          magnetPrioRulesState[idx - 1] = magnetPrioRulesState[idx];
+          magnetPrioRulesState[idx] = tmp;
+          renderMagnetPrioRules();
+        };
+        const downBtn = document.createElement("button");
+        downBtn.type = "button";
+        downBtn.className = "btn btn-sm";
+        downBtn.textContent = "↓";
+        downBtn.title = "下移降低优先级";
+        downBtn.disabled = idx === magnetPrioRulesState.length - 1;
+        downBtn.onclick = () => {
+          if (idx >= magnetPrioRulesState.length - 1) return;
+          const tmp = magnetPrioRulesState[idx + 1];
+          magnetPrioRulesState[idx + 1] = magnetPrioRulesState[idx];
+          magnetPrioRulesState[idx] = tmp;
+          renderMagnetPrioRules();
+        };
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-sm btn-danger";
+        delBtn.textContent = "✕";
+        delBtn.title = "删除该规则";
+        delBtn.onclick = () => {
+          magnetPrioRulesState.splice(idx, 1);
+          renderMagnetPrioRules();
+        };
+        acts.append(upBtn, downBtn, delBtn);
+        row.append(rank, sel, kwInput, acts);
+        host.append(row);
+      });
+    }
+
+    $("addMagnetPrioBtn").onclick = () => {
+      if (magnetPrioRulesState.length >= 12) {
+        toast("最多支持 12 条优先级规则");
+        return;
+      }
+      magnetPrioRulesState.push({ type: "keyword", value: "" });
+      renderMagnetPrioRules();
+      const inputs = $("magnetPrioList").querySelectorAll("input:not([hidden])");
+      if (inputs.length) inputs[inputs.length - 1].focus();
+    };
+
+    document.querySelectorAll("[data-prio-preset]").forEach((btn) => {
+      btn.onclick = () => {
+        const key = btn.dataset.prioPreset;
+        if (key === "ltx_size") {
+          magnetPrioRulesState = [
+            { type: "keyword", value: "LTX" },
+            { type: "size_desc", value: "" },
+          ];
+        } else if (key === "ltx_sub_size") {
+          magnetPrioRulesState = [
+            { type: "keyword", value: "LTX" },
+            { type: "subtitle", value: "" },
+            { type: "size_desc", value: "" },
+          ];
+        } else if (key === "sub_hd_size") {
+          magnetPrioRulesState = [
+            { type: "subtitle", value: "" },
+            { type: "hd", value: "" },
+            { type: "size_desc", value: "" },
+          ];
+        } else if (key === "vr_8k_size") {
+          magnetPrioRulesState = [
+            { type: "keyword", value: "8K" },
+            { type: "vr", value: "" },
+            { type: "size_desc", value: "" },
+          ];
+        } else if (key === "clear") {
+          magnetPrioRulesState = [];
+        }
+        renderMagnetPrioRules();
+      };
+    });
+
+    $("saveMagnetPrioBtn").onclick = async () => {
+      const btn = $("saveMagnetPrioBtn");
+      const cleaned = [];
+      for (const r of magnetPrioRulesState) {
+        const t = String(r.type || "").trim();
+        const v = String(r.value || "").trim();
+        if ((t === "keyword" || t === "exclude_keyword") && !v) {
+          toast("请为关键词规则填写至少一个关键词，或删除空白规则");
+          return;
+        }
+        cleaned.push(t === "keyword" || t === "exclude_keyword" ? { type: t, value: v } : { type: t });
+      }
+      btn.disabled = true;
+      try {
+        const res = await saveRuntimeSettings({ magnetPriorityRules: cleaned });
+        if (res && res.settings && Array.isArray(res.settings.magnetPriorityRules)) {
+          magnetPrioRulesState = res.settings.magnetPriorityRules.map((r) => ({ type: r.type, value: r.value || "" }));
+          renderMagnetPrioRules();
+        }
+        toast("磁力优先级规则已保存并热生效（已同步至所有 JavDB 页面）");
+      } catch (e) { toast("保存失败：" + e.message); }
+      finally { btn.disabled = false; }
     };
 
     $("saveSettingsBtn").onclick = async () => {

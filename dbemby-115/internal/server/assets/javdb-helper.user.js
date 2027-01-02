@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavDB 助手（预告 / VR / 短评 / 115 / Emby）
 // @namespace    https://github.com/tionmon/dbemby
-// @version      1.8.9
+// @version      1.9.0
 // @description  JavDB 作品页与列表页增强：Emby 一键并发预刮削与 STRM 极速入库、详情页自动预热、全屏沉浸海报墙、自定义列表卡片与过滤、外挂字幕 115 直传、演员百科与跨设备收藏屏蔽、4 站稳定磁力聚合、预告片/VR、标题翻译与 302 极速起播。
 // @author       tionmon
 // @match        https://javdb.com/*
@@ -216,10 +216,188 @@
     return (Boolean(name) && isSubtitle(name)) || (Boolean(fromUrl) && isSubtitle(fromUrl));
   }
 
-  function chooseDefaultDownloadIndex(items) {
-    if (!Array.isArray(items) || !items.length) return -1;
-    const preferred = items.findIndex((item) => !isSubtitleOnlyDownloadItem(item));
-    return preferred >= 0 ? preferred : 0;
+  const DEFAULT_MAGNET_PRIORITY_RULES = [
+    { type: "subtitle" },
+    { type: "hd" },
+    { type: "size_desc" },
+  ];
+
+  const MAGNET_PRIORITY_RULE_OPTIONS = [
+    ["keyword", "含关键词（不区分大小写）"],
+    ["exclude_keyword", "避开关键词（不区分大小写）"],
+    ["subtitle", "含中文字幕"],
+    ["uncensored", "无码 / 破解"],
+    ["hd", "高清（1080P / 4K / 8K）"],
+    ["vr", "VR / 8KVR"],
+    ["size_desc", "文件体积较大优先"],
+    ["size_asc", "文件体积较小优先"],
+    ["date_desc", "发布日期较新优先"],
+    ["sources_desc", "多站命中数优先"],
+    ["native_first", "JavDB 原生链接优先"],
+  ];
+
+  function normalizeMagnetPriorityRules(raw, fallback = DEFAULT_MAGNET_PRIORITY_RULES) {
+    if (!Array.isArray(raw)) {
+      return Array.isArray(fallback) ? fallback.map((r) => ({ ...r })) : [];
+    }
+    const out = [];
+    const seenNonKw = new Set();
+    const allowedNonKw = new Set(["subtitle", "uncensored", "hd", "vr", "size_desc", "size_asc", "date_desc", "sources_desc", "native_first"]);
+    for (const item of raw) {
+      if (out.length >= 12) break;
+      if (!item || typeof item !== "object") continue;
+      const type = String(item.type || "").trim().toLowerCase();
+      const value = String(item.value || "").trim();
+      if (type === "keyword" || type === "exclude_keyword") {
+        if (!value) continue;
+        out.push({ type, value: value.slice(0, 80) });
+      } else if (allowedNonKw.has(type) && !seenNonKw.has(type)) {
+        seenNonKw.add(type);
+        out.push({ type });
+      }
+    }
+    return out;
+  }
+
+  function getEffectiveMagnetPriorityRules() {
+    if (Array.isArray(serverRuntimeMeta.magnetPriorityRules)) {
+      return serverRuntimeMeta.magnetPriorityRules;
+    }
+    return DEFAULT_MAGNET_PRIORITY_RULES;
+  }
+
+  function splitKeywordTokens(value) {
+    return String(value || "")
+      .split(/[,，|]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+  }
+
+  function normalizeMagnetCandidate(item, index) {
+    const url = String(item?.url || item?.maglink || "").trim();
+    const name = String(item?.name || item?.title || linkName(url) || "").trim();
+    const files = String(item?.files || "").trim();
+    const size = String(item?.size || "").trim();
+    const sizeBytes = Number(item?.sizeBytes) > 0 ? Number(item.sizeBytes) : parseSizeBytes(size);
+    const date = String(item?.date || "").trim();
+    const dateMs = Number(item?.dateMs) > 0 ? Number(item.dateMs) : parseDateMs(date);
+    const rawTags = Array.isArray(item?.tags) ? item.tags : [];
+    const tags = detectMagnetTags(name, url, rawTags);
+    const haystack = `${name} ${rawTags.join(" ")} ${tags.join(" ")} ${linkName(url)}`.toLowerCase();
+    const hasNative = item?.hasNative !== undefined ? Boolean(item.hasNative) : true;
+    const sourceCount = Number(item?.sourceCount) > 0 ? Number(item.sourceCount) : 1;
+    const subtitleOnly = isSubtitleOnlyDownloadItem({ name, url, files });
+    const hash = String(item?.hash || "").toLowerCase() || magnetHashOf(url);
+    return {
+      index,
+      raw: item,
+      url,
+      hash,
+      name: name || `链接 ${index + 1}`,
+      size,
+      sizeBytes,
+      date,
+      dateMs,
+      files,
+      tags,
+      haystack,
+      hasNative,
+      sourceCount,
+      subtitleOnly,
+    };
+  }
+
+  function evalMagnetRuleScore(cand, rule) {
+    const type = rule && rule.type;
+    switch (type) {
+      case "keyword": {
+        const toks = splitKeywordTokens(rule.value);
+        if (!toks.length) return { score: 0, label: "" };
+        const hit = toks.find((t) => cand.haystack.includes(t));
+        return hit ? { score: 1, label: `命中:${rule.value}` } : { score: 0, label: "" };
+      }
+      case "exclude_keyword": {
+        const toks = splitKeywordTokens(rule.value);
+        if (!toks.length) return { score: 0, label: "" };
+        const hit = toks.find((t) => cand.haystack.includes(t));
+        return hit ? { score: 0, label: "" } : { score: 1, label: "" };
+      }
+      case "subtitle":
+        return cand.tags.includes("字幕") ? { score: 1, label: "字幕" } : { score: 0, label: "" };
+      case "uncensored":
+        return cand.tags.includes("无码") ? { score: 1, label: "无码" } : { score: 0, label: "" };
+      case "hd":
+        return cand.tags.includes("高清") ? { score: 1, label: "高清" } : { score: 0, label: "" };
+      case "vr":
+        return cand.tags.includes("VR") ? { score: 1, label: "VR" } : { score: 0, label: "" };
+      case "size_desc":
+        return { score: cand.sizeBytes || 0, label: "" };
+      case "size_asc":
+        return { score: cand.sizeBytes > 0 ? -cand.sizeBytes : Number.NEGATIVE_INFINITY, label: "" };
+      case "date_desc":
+        return { score: cand.dateMs || 0, label: "" };
+      case "sources_desc":
+        return { score: cand.sourceCount || 1, label: "" };
+      case "native_first":
+        return { score: cand.hasNative ? 1 : 0, label: "" };
+      default:
+        return { score: 0, label: "" };
+    }
+  }
+
+  function rankMagnetCandidates(items, rules = null, minSizeMbOverride = null) {
+    if (!Array.isArray(items) || !items.length) return [];
+    const activeRules = Array.isArray(rules) ? rules : getEffectiveMagnetPriorityRules();
+    const minMb = minSizeMbOverride !== null && minSizeMbOverride !== undefined
+      ? Number(minSizeMbOverride)
+      : Number(serverRuntimeMeta.minSizeMb || 0);
+    const minSizeBytes = Number.isFinite(minMb) && minMb > 0 ? minMb * 1024 * 1024 : 0;
+
+    const evaluated = items.map((item, idx) => {
+      const cand = normalizeMagnetCandidate(item, idx);
+      const tier = cand.subtitleOnly
+        ? 0
+        : (minSizeBytes > 0 && cand.sizeBytes > 0 && cand.sizeBytes < minSizeBytes ? 1 : 2);
+      const scores = [];
+      const matchedLabels = [];
+      for (const rule of activeRules) {
+        const ev = evalMagnetRuleScore(cand, rule);
+        scores.push(ev.score);
+        if (ev.label) matchedLabels.push(ev.label);
+      }
+      return { cand, tier, scores, matchedLabels };
+    });
+
+    evaluated.sort((a, b) => {
+      if (b.tier !== a.tier) return b.tier - a.tier;
+      for (let i = 0; i < activeRules.length; i += 1) {
+        const sa = a.scores[i];
+        const sb = b.scores[i];
+        if (sb !== sa) return sb > sa ? 1 : -1;
+      }
+      return a.cand.index - b.cand.index;
+    });
+
+    return evaluated.map((entry) => {
+      const reasons = [...entry.matchedLabels];
+      if (entry.cand.size) reasons.push(entry.cand.size);
+      return {
+        ...entry.cand,
+        tier: entry.tier,
+        matchSummary: reasons.join(" · "),
+      };
+    });
+  }
+
+  function chooseBestMagnetCandidate(items, rules = null) {
+    const ranked = rankMagnetCandidates(items, rules);
+    if (!ranked.length) return null;
+    return ranked[0];
+  }
+
+  function chooseDefaultDownloadIndex(items, rules = null) {
+    const best = chooseBestMagnetCandidate(items, rules);
+    return best ? best.index : -1;
   }
 
   function base32ToHex(b32) {
@@ -528,6 +706,9 @@
     adminVrPlayerScheme: "",
     playerMultiWindow: true,
     magnetAutoSearch: true,
+    magnetPriorityRules: typeof GM_getValue === "function"
+      ? normalizeMagnetPriorityRules(GM_getValue("dbemby_server_magnet_prio_rules", null), DEFAULT_MAGNET_PRIORITY_RULES)
+      : DEFAULT_MAGNET_PRIORITY_RULES.map((r) => ({ ...r })),
     translateMode: "click",
     translateProvider: "google",
     translateTargetLang: "zh-CN",
@@ -961,6 +1142,10 @@
     }
     if (typeof data.magnetAutoSearch === "boolean") {
       serverRuntimeMeta.magnetAutoSearch = data.magnetAutoSearch;
+    }
+    if (Array.isArray(data.magnetPriorityRules)) {
+      serverRuntimeMeta.magnetPriorityRules = normalizeMagnetPriorityRules(data.magnetPriorityRules, DEFAULT_MAGNET_PRIORITY_RULES);
+      try { GM_setValue("dbemby_server_magnet_prio_rules", serverRuntimeMeta.magnetPriorityRules); } catch (_) {}
     }
     if (typeof data.translateMode === "string" && data.translateMode.trim()) {
       serverRuntimeMeta.translateMode = normalizeTranslateModePref(data.translateMode) || "click";
@@ -2660,6 +2845,80 @@
       border-color: var(--dbemby-info-border) !important;
       background: var(--dbemby-info-bg) !important;
       color: var(--dbemby-info-fg) !important;
+    }
+    .dbemby-badge.is-best-pick {
+      background: var(--dbemby-warning-bg) !important;
+      border-color: var(--dbemby-warning-border) !important;
+      color: var(--dbemby-warning-fg) !important;
+      font-weight: 600 !important;
+    }
+    .dbemby-prio-box {
+      border: 1px solid var(--dbemby-border) !important;
+      border-radius: 10px !important;
+      background: var(--dbemby-surface) !important;
+      padding: 10px 12px !important;
+      display: flex !important;
+      flex-direction: column !important;
+      gap: 8px !important;
+      margin-bottom: 12px !important;
+    }
+    .dbemby-prio-head {
+      display: flex !important;
+      align-items: center !important;
+      justify-content: space-between !important;
+      gap: 8px !important;
+      flex-wrap: wrap !important;
+    }
+    .dbemby-prio-list {
+      display: flex !important;
+      flex-direction: column !important;
+      gap: 6px !important;
+    }
+    .dbemby-prio-row {
+      display: flex !important;
+      align-items: center !important;
+      gap: 6px !important;
+      flex-wrap: wrap !important;
+    }
+    .dbemby-prio-rank {
+      display: inline-flex !important;
+      align-items: center !important;
+      justify-content: center !important;
+      min-width: 24px !important;
+      height: 22px !important;
+      padding: 0 6px !important;
+      border-radius: 999px !important;
+      background: var(--dbemby-primary) !important;
+      color: var(--dbemby-primary-fg) !important;
+      font: 600 11px/1 var(--dbemby-font-mono) !important;
+      flex: none !important;
+    }
+    .dbemby-prio-row .dbemby-select {
+      flex: 0 1 175px !important;
+      min-width: 145px !important;
+      height: 30px !important;
+      padding: 0 24px 0 8px !important;
+      font-size: 12px !important;
+    }
+    .dbemby-prio-row .dbemby-input {
+      flex: 1 1 110px !important;
+      min-width: 90px !important;
+      height: 30px !important;
+      padding: 0 8px !important;
+      font-size: 12px !important;
+    }
+    .dbemby-prio-acts {
+      display: inline-flex !important;
+      align-items: center !important;
+      gap: 4px !important;
+      margin-left: auto !important;
+    }
+    .dbemby-prio-foot {
+      display: flex !important;
+      align-items: center !important;
+      justify-content: space-between !important;
+      gap: 6px !important;
+      flex-wrap: wrap !important;
     }
     .dbemby-badge.is-subtle {
       color: var(--dbemby-muted-fg) !important;
@@ -6471,8 +6730,8 @@
     const missingBehaviorSelect = document.createElement("select");
     missingBehaviorSelect.className = "dbemby-select";
     for (const [val, label] of [
-      ["manual", "手动挑选磁力（开始后缩至右侧悬浮）"],
-      ["auto", "自动优选资源（免弹窗直入右侧队列）"],
+      ["manual", "手动挑选（弹窗按优先级预选最优）"],
+      ["auto", "自动优选（预热锁定最优，点击马上推）"],
     ]) {
       const opt = document.createElement("option");
       opt.value = val;
@@ -6496,7 +6755,7 @@
     }
 
     behaviorGrid.append(
-      field("未入库点击正片时", missingBehaviorSelect),
+      field("一键入库选种模式", missingBehaviorSelect),
       field("入库 Emby 时自动起播", embyAutoPlaySelect),
     );
 
@@ -6542,6 +6801,142 @@
       field("磁力聚合搜索", magnetAutoSelect),
     );
 
+    const prioDraft = getEffectiveMagnetPriorityRules().map((r) => ({ type: r.type, value: r.value || "" }));
+    let prioDirty = false;
+    const prioBox = document.createElement("div");
+    prioBox.className = "dbemby-prio-box";
+    const prioHead = document.createElement("div");
+    prioHead.className = "dbemby-prio-head";
+    const prioTitle = document.createElement("span");
+    prioTitle.className = "dbemby-check-title";
+    prioTitle.textContent = "磁力自动优选优先级（服务端同步）";
+    const prioSub = document.createElement("span");
+    prioSub.className = "dbemby-muted";
+    prioSub.textContent = "按顺序逐级筛选，同分进下一级";
+    prioHead.append(prioTitle, prioSub);
+
+    const prioListEl = document.createElement("div");
+    prioListEl.className = "dbemby-prio-list";
+
+    const renderPrioEditor = () => {
+      prioListEl.innerHTML = "";
+      if (!prioDraft.length) {
+        const empty = document.createElement("div");
+        empty.className = "dbemby-muted";
+        empty.textContent = "当前无自定义规则（将按页面原顺序选取首个有效视频）。";
+        prioListEl.append(empty);
+        return;
+      }
+      prioDraft.forEach((rule, idx) => {
+        const row = document.createElement("div");
+        row.className = "dbemby-prio-row";
+        const rank = document.createElement("span");
+        rank.className = "dbemby-prio-rank";
+        rank.textContent = `#${idx + 1}`;
+        const sel = document.createElement("select");
+        sel.className = "dbemby-select";
+        for (const [val, label] of MAGNET_PRIORITY_RULE_OPTIONS) {
+          const opt = document.createElement("option");
+          opt.value = val;
+          opt.textContent = label;
+          if (rule.type === val) opt.selected = true;
+          sel.append(opt);
+        }
+        const kw = document.createElement("input");
+        kw.className = "dbemby-input is-mono";
+        kw.value = rule.value || "";
+        kw.placeholder = rule.type === "exclude_keyword" ? "避开词，逗号分隔" : "如 LTX（不区分大小写）";
+        kw.hidden = rule.type !== "keyword" && rule.type !== "exclude_keyword";
+        sel.addEventListener("change", () => {
+          prioDirty = true;
+          prioDraft[idx].type = sel.value;
+          const needsKw = sel.value === "keyword" || sel.value === "exclude_keyword";
+          if (!needsKw) prioDraft[idx].value = "";
+          kw.hidden = !needsKw;
+          if (needsKw) kw.focus();
+        });
+        kw.addEventListener("input", () => {
+          prioDirty = true;
+          prioDraft[idx].value = kw.value;
+        });
+
+        const acts = document.createElement("div");
+        acts.className = "dbemby-prio-acts";
+        const upBtn = document.createElement("button");
+        upBtn.type = "button";
+        upBtn.className = "dbemby-mag-act is-ghost";
+        upBtn.textContent = "↑";
+        upBtn.disabled = idx === 0;
+        upBtn.addEventListener("click", () => {
+          if (idx <= 0) return;
+          prioDirty = true;
+          const tmp = prioDraft[idx - 1];
+          prioDraft[idx - 1] = prioDraft[idx];
+          prioDraft[idx] = tmp;
+          renderPrioEditor();
+        });
+        const downBtn = document.createElement("button");
+        downBtn.type = "button";
+        downBtn.className = "dbemby-mag-act is-ghost";
+        downBtn.textContent = "↓";
+        downBtn.disabled = idx === prioDraft.length - 1;
+        downBtn.addEventListener("click", () => {
+          if (idx >= prioDraft.length - 1) return;
+          prioDirty = true;
+          const tmp = prioDraft[idx + 1];
+          prioDraft[idx + 1] = prioDraft[idx];
+          prioDraft[idx] = tmp;
+          renderPrioEditor();
+        });
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "dbemby-mag-act is-ghost";
+        delBtn.textContent = "✕";
+        delBtn.addEventListener("click", () => {
+          prioDirty = true;
+          prioDraft.splice(idx, 1);
+          renderPrioEditor();
+        });
+        acts.append(upBtn, downBtn, delBtn);
+        row.append(rank, sel, kw, acts);
+        prioListEl.append(row);
+      });
+    };
+    renderPrioEditor();
+
+    const prioFoot = document.createElement("div");
+    prioFoot.className = "dbemby-prio-foot";
+    const prioPresets = document.createElement("div");
+    prioPresets.className = "dbemby-inline-actions";
+    for (const [label, preset] of [
+      ["LTX → 体积大", [{ type: "keyword", value: "LTX" }, { type: "size_desc", value: "" }]],
+      ["LTX → 中字 → 体积大", [{ type: "keyword", value: "LTX" }, { type: "subtitle", value: "" }, { type: "size_desc", value: "" }]],
+      ["中字 → 高清 → 体积大", [{ type: "subtitle", value: "" }, { type: "hd", value: "" }, { type: "size_desc", value: "" }]],
+    ]) {
+      const pBtn = document.createElement("button");
+      pBtn.type = "button";
+      pBtn.className = "dbemby-mag-act is-ghost";
+      pBtn.textContent = label;
+      pBtn.addEventListener("click", () => {
+        prioDirty = true;
+        prioDraft.splice(0, prioDraft.length, ...preset.map((r) => ({ ...r })));
+        renderPrioEditor();
+      });
+      prioPresets.append(pBtn);
+    }
+    const addPrioBtn = document.createElement("button");
+    addPrioBtn.type = "button";
+    addPrioBtn.className = "dbemby-mag-act";
+    addPrioBtn.textContent = "+ 添加规则";
+    addPrioBtn.addEventListener("click", () => {
+      if (prioDraft.length >= 12) return;
+      prioDirty = true;
+      prioDraft.push({ type: "keyword", value: "" });
+      renderPrioEditor();
+    });
+    prioFoot.append(prioPresets, addPrioBtn);
+    prioBox.append(prioHead, prioListEl, prioFoot);
+
     const multiWindowToggle = checkRow(
       "多窗口打开播放器",
       "播放 A 时再点 B，打开新窗口同时播放（支持 MPV / PotPlayer）",
@@ -6563,6 +6958,7 @@
       playerGrid,
       behaviorGrid,
       extraGrid,
+      prioBox,
       multiWindowToggle.row,
       prefetchToggle.row,
     );
@@ -6613,7 +7009,15 @@
     footRight.append(adminBtn, testBtn, close, save);
     modal.footer.append(footLeft, footRight);
 
-    save.addEventListener("click", () => {
+    save.addEventListener("click", async () => {
+      if (prioDirty) {
+        for (const r of prioDraft) {
+          if ((r.type === "keyword" || r.type === "exclude_keyword") && !String(r.value || "").trim()) {
+            setStatus("请为关键词优先级填写内容，或删除空白规则", "warning");
+            return;
+          }
+        }
+      }
       saveConfig({
         serverUrl: serverUrlInput.value,
         token: tokenInput.value,
@@ -6626,18 +7030,42 @@
         translateMode: translateModeSelect.value,
         magnetAutoSearch: magnetAutoSelect.value,
       });
+      const nextBase = normalizeServerUrl(serverUrlInput.value);
+      const nextToken = String(tokenInput.value || "").trim();
+      if (prioDirty) {
+        const cleanRules = normalizeMagnetPriorityRules(prioDraft, []);
+        serverRuntimeMeta.magnetPriorityRules = cleanRules;
+        try { GM_setValue("dbemby_server_magnet_prio_rules", cleanRules); } catch (_) {}
+        if (nextBase && nextToken) {
+          try {
+            const res = await dbembyServerJson(nextBase, nextToken, "/api/settings", {
+              method: "PUT",
+              body: { magnetPriorityRules: cleanRules },
+              timeout: 8000,
+            });
+            if (res && res.settings && Array.isArray(res.settings.magnetPriorityRules)) {
+              serverRuntimeMeta.magnetPriorityRules = normalizeMagnetPriorityRules(res.settings.magnetPriorityRules, []);
+              try { GM_setValue("dbemby_server_magnet_prio_rules", serverRuntimeMeta.magnetPriorityRules); } catch (_) {}
+            }
+          } catch (err) {
+            showToast(`磁力规则同步服务端失败：${err.message || err}`, "error");
+          }
+        }
+        prioDirty = false;
+      }
       clearTrailerRuntimeCache();
       clearPlayIndexCache();
       abortServerLongPoll();
       activeServerBaseUrl = "";
       serverJobsRev = 0;
-      const nextBase = normalizeServerUrl(serverUrlInput.value);
       refreshServerMeta(serverUrlInput.value, { force: true }).catch(() => {});
-      if (nextBase && String(tokenInput.value || "").trim()) {
+      if (nextBase && nextToken) {
         syncServerJobsOnce(nextBase).then((st) => {
           if (st && (st.hasRunningOrQueued || st.hasSuspended)) ensureServerJobsWatch(nextBase, st);
         }).catch(() => {});
       }
+      refreshDetailPrewarmBestMagnet();
+      if (aggPanelState && typeof aggPanelState.renderAggList === "function") aggPanelState.renderAggList();
       refreshCurrentPagePlayIndicators(true);
       refreshTrackedEmbyButtonTitles();
       syncTitleTranslations(true);
@@ -6752,6 +7180,32 @@
     return reqPromise;
   }
 
+  function getDetailModalMagnets(code = "") {
+    const targetCode = code || getPageCode();
+    if (
+      getMovieId()
+      && aggPanelState
+      && (!targetCode || codesEquivalent(aggPanelState.code, targetCode))
+      && typeof aggPanelState.getMerged === "function"
+    ) {
+      return aggPanelState.getMerged().map((m) => ({
+        url: m.maglink,
+        type: m.isEd2k ? "ed2k" : "magnet",
+        name: m.title,
+        size: m.size,
+        sizeBytes: m.sizeBytes,
+        files: m.files,
+        date: m.date,
+        dateMs: m.dateMs,
+        tags: m.tags,
+        hasNative: m.hasNative,
+        sourceCount: m.sourceCount,
+        sources: m.sources,
+      }));
+    }
+    return getMagnets();
+  }
+
   function open115Modal(options = {}) {
     const context = options && options.context ? options.context : null;
     const code = (context && context.code) || getPageCode();
@@ -6760,7 +7214,7 @@
       return;
     }
     const config = getConfig();
-    const magnets = Array.isArray(options.magnets) ? options.magnets : getMagnets();
+    const magnets = Array.isArray(options.magnets) ? options.magnets : getDetailModalMagnets(code);
     const modal = openModal("115 离线推送", {
       wide: true,
       badge: code,
@@ -6886,6 +7340,13 @@
       name.textContent = magnet.name;
       const meta = document.createElement("div");
       meta.className = "dbemby-magnet-meta";
+      if (magnet._bestPick) {
+        const bestEl = document.createElement("span");
+        bestEl.className = "dbemby-badge is-best-pick";
+        bestEl.textContent = "★ 优选";
+        if (magnet._bestSummary) bestEl.title = `按自定义优先级自动预选（${magnet._bestSummary}）`;
+        meta.append(bestEl);
+      }
       const tags = Array.isArray(magnet.tags) ? magnet.tags : [];
       const hasProtocolTag = tags.some((tag) => /^(ed2k|magnet)$/i.test(tag));
       if (!hasProtocolTag) {
@@ -6923,9 +7384,16 @@
     };
 
     if (magnets.length) {
-      const defaultIndex = chooseDefaultDownloadIndex(magnets);
-      magnets.forEach((magnet, index) => {
-        appendModalMagnetRow(magnet, index === defaultIndex);
+      const ranked = rankMagnetCandidates(magnets);
+      ranked.forEach((entry, rankIdx) => {
+        const m = { ...entry.raw };
+        if (!m.url && entry.url) m.url = entry.url;
+        if (!m.name && entry.name) m.name = entry.name;
+        if (rankIdx === 0) {
+          m._bestPick = true;
+          m._bestSummary = entry.matchSummary || "";
+        }
+        appendModalMagnetRow(m, rankIdx === 0);
       });
     } else {
       const empty = document.createElement("div");
@@ -8715,24 +9183,35 @@
         });
         return;
       }
-      // Detail page auto-mode: pick preferred magnet synchronously & push in right-side tray with zero modal!
-      const magnets = getMagnets();
-      const idx = chooseDefaultDownloadIndex(magnets);
-      if (idx >= 0 && magnets[idx] && magnets[idx].url) {
+      // Detail page auto-mode: use prewarmed optimal magnet immediately with zero modal!
+      const prewarmed = getPrewarmedBestMagnet(targetCode);
+      if (prewarmed && prewarmed.url) {
         enqueuePushJob({
           code: targetCode,
-          magnet: magnets[idx].url,
+          magnet: prewarmed.url,
           autoPlay: true,
           context: { code: targetCode },
-          initialNote: `自动优选：${magnets[idx].name}`,
+          initialNote: `预热最优直推：${prewarmed.name}${prewarmed.matchSummary ? ` (${prewarmed.matchSummary})` : ""}`,
         });
       } else {
-        open115Modal({
-          context: { code: targetCode },
-          magnets,
-          autoPlayAfterPush: true,
-          notice: `未在索引中找到 ${targetCode}，且页面未检测到可用磁力链接；请手动粘贴后推送，完成后将自动入库并唤起 ${playerName}。`,
-        });
+        const magnets = getMagnets();
+        const idx = chooseDefaultDownloadIndex(magnets);
+        if (idx >= 0 && magnets[idx] && magnets[idx].url) {
+          enqueuePushJob({
+            code: targetCode,
+            magnet: magnets[idx].url,
+            autoPlay: true,
+            context: { code: targetCode },
+            initialNote: `自动优选：${magnets[idx].name}`,
+          });
+        } else {
+          open115Modal({
+            context: { code: targetCode },
+            magnets,
+            autoPlayAfterPush: true,
+            notice: `未在索引中找到 ${targetCode}，且页面未检测到可用磁力链接；请手动粘贴后推送，完成后将自动入库并唤起 ${playerName}。`,
+          });
+        }
       }
     };
 
@@ -8777,7 +9256,7 @@
           fetchError = error.message || String(error);
         }
       } else {
-        magnets = getMagnets();
+        magnets = getDetailModalMagnets(targetCode);
       }
 
       const playerName = getPlayerLabelFor(targetCode, null, "", cfg);
@@ -8962,14 +9441,18 @@
       const inLib = Boolean(lib && lib.found && lib.record);
       const embyAuto = effectiveEmbyAutoPlay();
       const playerName = getPlayerLabelFor(code, lib && lib.record ? lib.record : null);
+      const preBest = isDock && detailPrewarmedBest && codesEquivalent(detailPrewarmedBest.code, code) && detailPrewarmedBest.url
+        ? detailPrewarmedBest
+        : null;
+      const preNote = preBest ? `\n已预选最优磁力：${preBest.name}${preBest.matchSummary ? ` · ${preBest.matchSummary}` : ""}` : "";
       if (inLib) {
         button.title = embyAuto
           ? `已在 115 库 · 点击立即用 ${playerName} 开播并并发生成 STRM 入库 Emby`
           : `已在 115 库 · 点击 2 秒生成 STRM 并并发刮削入库 Emby`;
       } else {
-        button.title = embyAuto
+        button.title = (embyAuto
           ? `一键并发入库 115（落地即用 ${playerName} 起播）+ 并发刮削入库 Emby`
-          : `一键并发入库 115 + MTT 预刮削 + 生成 STRM 入库 Emby`;
+          : `一键并发入库 115 + MTT 预刮削 + 生成 STRM 入库 Emby`) + preNote;
       }
       if (isDock) {
         button.innerHTML = `${UI_ICONS.emby}<span>Emby</span>`;
@@ -9053,8 +9536,155 @@
     return Object.keys(hints).length ? hints : null;
   }
 
+  let detailPrewarmedBest = null; // { code, url, hash, name, size, sizeBytes, matchSummary, source, poolCount, at }
+  let detailDockPush115Btn = null;
+
+  function updateDetailDockPrewarmTooltips() {
+    if (!getMovieId()) return;
+    const code = getPageCode();
+    if (!code) return;
+    const best = detailPrewarmedBest && codesEquivalent(detailPrewarmedBest.code, code) ? detailPrewarmedBest : null;
+    if (detailDockPush115Btn && detailDockPush115Btn.isConnected) {
+      const cfg = getConfig();
+      if (cfg.playMissingBehavior === "auto" && best && best.url) {
+        const srcTag = best.source === "merged" ? "多站聚合" : "原生";
+        detailDockPush115Btn.title = `已预选最优磁力（${srcTag}）：${best.name}${best.matchSummary ? ` · ${best.matchSummary}` : ""}\n点击立即推送 115（Shift+点击手动挑磁力）`;
+      } else {
+        detailDockPush115Btn.title = best && best.url
+          ? `115 推送（已按优先级预选：${best.name}${best.matchSummary ? ` · ${best.matchSummary}` : ""}）`
+          : "推送作品到 115";
+      }
+    }
+    refreshTrackedEmbyButtonTitles();
+  }
+
+  function refreshDetailPrewarmBestMagnet(codeOverride = "", candidates = null, source = "") {
+    if (!getMovieId()) {
+      detailPrewarmedBest = null;
+      return null;
+    }
+    const rawCode = codeOverride || getPageCode();
+    if (!rawCode) {
+      detailPrewarmedBest = null;
+      return null;
+    }
+    let norm;
+    try {
+      norm = normalizeCodeInput(rawCode);
+    } catch (_) {
+      return null;
+    }
+    if (!codesEquivalent(getPageCode(), norm)) return null;
+
+    let pool = candidates;
+    let src = source;
+    if (!Array.isArray(pool)) {
+      if (aggPanelState && codesEquivalent(aggPanelState.code, norm) && typeof aggPanelState.getMerged === "function") {
+        pool = aggPanelState.getMerged();
+        src = aggPanelState.searched ? "merged" : "native";
+      } else {
+        pool = getMagnets();
+        src = "native";
+      }
+    }
+    const best = chooseBestMagnetCandidate(pool);
+    if (!best || !best.url) {
+      detailPrewarmedBest = {
+        code: norm,
+        url: "",
+        hash: "",
+        name: "",
+        size: "",
+        sizeBytes: 0,
+        matchSummary: "",
+        source: src || "native",
+        poolCount: Array.isArray(pool) ? pool.length : 0,
+        at: Date.now(),
+      };
+    } else {
+      detailPrewarmedBest = {
+        code: norm,
+        url: best.url,
+        hash: best.hash || magnetHashOf(best.url),
+        name: best.name,
+        size: best.size,
+        sizeBytes: best.sizeBytes,
+        matchSummary: best.matchSummary || "",
+        source: src || "native",
+        poolCount: Array.isArray(pool) ? pool.length : 0,
+        at: Date.now(),
+      };
+    }
+    updateDetailDockPrewarmTooltips();
+    return detailPrewarmedBest;
+  }
+
+  function getPrewarmedBestMagnet(code) {
+    if (!getMovieId() || !code) return null;
+    if (detailPrewarmedBest && codesEquivalent(detailPrewarmedBest.code, code) && detailPrewarmedBest.url) {
+      return detailPrewarmedBest;
+    }
+    const fresh = refreshDetailPrewarmBestMagnet(code);
+    return fresh && fresh.url ? fresh : null;
+  }
+
+  async function handleDetail115Push(triggerButton = null, event = null) {
+    const targetCode = getPageCode();
+    if (!targetCode) {
+      showToast("没有识别到当前作品的番号", "error");
+      return;
+    }
+    const cfg = getConfig();
+    const forceManual = Boolean(event && event.shiftKey);
+    const cachedPlay = getCachedPlayRecord(targetCode);
+    const alreadyIn115 = Boolean(cachedPlay && cachedPlay.found && cachedPlay.record);
+
+    if (forceManual || cfg.playMissingBehavior !== "auto" || alreadyIn115) {
+      open115Modal({ context: { code: targetCode } });
+      return;
+    }
+    if (!cfg.serverUrl || !cfg.token) {
+      showToast("请先配置 dbemby-115 服务地址与 API Token", "error");
+      openSettingsModal();
+      return;
+    }
+
+    let best = getPrewarmedBestMagnet(targetCode);
+    if ((!best || !best.url) && aggPanelState && codesEquivalent(aggPanelState.code, targetCode) && aggPanelState.loading && aggPanelState.searchPromise) {
+      if (triggerButton) {
+        triggerButton.dataset.busy = "1";
+        triggerButton.classList.add("is-busy");
+      }
+      try {
+        await Promise.race([aggPanelState.searchPromise, sleep(4000)]);
+      } catch (_) {}
+      if (triggerButton) {
+        delete triggerButton.dataset.busy;
+        triggerButton.classList.remove("is-busy");
+      }
+      best = getPrewarmedBestMagnet(targetCode);
+    }
+
+    if (best && best.url) {
+      enqueuePushJob({
+        code: targetCode,
+        magnet: best.url,
+        autoPlay: false,
+        context: { code: targetCode },
+        initialNote: `预热最优直推：${best.name}${best.matchSummary ? ` (${best.matchSummary})` : ""}`,
+      });
+      return;
+    }
+    open115Modal({
+      context: { code: targetCode },
+      notice: `未检测到 ${targetCode} 可用磁力链接，可点击「聚合 4 站搜索」或手动粘贴后推送。`,
+    });
+  }
+
   function scheduleEmbyDetailPrewarm(code) {
     if (!code || !getMovieId()) return;
+    // Immediately lock optimal magnet from native DOM during detail-page prewarm!
+    refreshDetailPrewarmBestMagnet(code);
     const cfg = getConfig();
     const base = normalizeServerUrl(cfg.serverUrl);
     if (!base || !cfg.token) return;
@@ -9071,12 +9701,20 @@
       if (!serverRuntimeMeta.loaded) {
         await refreshServerMeta(base);
       }
-      if (!serverRuntimeMeta.embyEnabled) return;
       // Guard against Turbo/PJAX navigation while /health was in flight so we never attach Page B's hints to Page A!
       if (!codesEquivalent(getPageCode(), norm)) return;
       embyPrewarmCooldownMap.set(norm, Date.now());
       if (embyPrewarmCooldownMap.size > 120) {
         embyPrewarmCooldownMap.delete(embyPrewarmCooldownMap.keys().next().value);
+      }
+      if (!serverRuntimeMeta.embyEnabled) {
+        // Pure 115 mode: still pre-create 115 target folder during detail-page prewarm so click-to-push skips EnsurePath!
+        await dbembyServerJson(base, cfg.token, "/api/push/prepare", {
+          method: "POST",
+          body: { code: norm },
+          timeout: 6000,
+        });
+        return;
       }
       const hints = extractDetailPageHints();
       const res = await dbembyServerJson(base, cfg.token, "/api/emby/prewarm", {
@@ -9204,6 +9842,29 @@
         });
         return;
       }
+      // Detail page: use prewarmed optimal magnet immediately (0ms)!
+      let prewarmed = getPrewarmedBestMagnet(targetCode);
+      if ((!prewarmed || !prewarmed.url) && aggPanelState && codesEquivalent(aggPanelState.code, targetCode) && aggPanelState.loading && aggPanelState.searchPromise) {
+        try {
+          await Promise.race([aggPanelState.searchPromise, sleep(4000)]);
+        } catch (_) {}
+        prewarmed = getPrewarmedBestMagnet(targetCode);
+      }
+      if (prewarmed && prewarmed.url) {
+        enqueuePushJob({
+          code: targetCode,
+          magnet: prewarmed.url,
+          autoPlay: shouldAutoPlay,
+          embySync: true,
+          hints,
+          forceRescrape,
+          context: { code: targetCode },
+          initialNote: shouldAutoPlay
+            ? `预热最优直推 Emby 并自动起播：${prewarmed.name}${prewarmed.matchSummary ? ` (${prewarmed.matchSummary})` : ""}`
+            : `预热最优直推 Emby：${prewarmed.name}${prewarmed.matchSummary ? ` (${prewarmed.matchSummary})` : ""}`,
+        });
+        return;
+      }
       const magnets = getMagnets();
       const idx = chooseDefaultDownloadIndex(magnets);
       if (idx >= 0 && magnets[idx] && magnets[idx].url) {
@@ -9254,7 +9915,7 @@
           hints = { ...entry.hints, ...(hints || {}) };
         }
       } else {
-        magnets = getMagnets();
+        magnets = getDetailModalMagnets(targetCode);
       }
     } catch (err) {
       fetchError = err.message || String(err);
@@ -9422,6 +10083,18 @@
     }
     if (action === "push115") {
       if (!info.movieId || (button && button.dataset.busy === "1")) return;
+      const cfg = getConfig();
+      const forceManual = Boolean(event && event.shiftKey);
+      if (cfg.playMissingBehavior === "auto" && !forceManual) {
+        enqueuePushJob({
+          code: info.code,
+          movieId: info.movieId,
+          autoPlay: false,
+          context: info,
+          initialNote: "自动按优先级选种并推送 115…",
+        });
+        return;
+      }
       const originalTitle = button ? button.title : "";
       if (button) {
         button.dataset.busy = "1";
@@ -9543,7 +10216,7 @@
       { label: "短评", icon: UI_ICONS.reviews, className: "dbemby-fab", handler: () => openCommunity("reviews") },
       { label: "相关清单", icon: UI_ICONS.lists, className: "dbemby-fab", handler: () => openCommunity("lists") },
       { label: "字幕", icon: UI_ICONS.subtitles, className: "dbemby-fab", title: "检索外挂中文字幕（迅雷 + SubtitleCat）并一键直传至 115 作品目录", handler: () => openSubtitleModal(getPageCode()) },
-      { label: "115 推送", icon: UI_ICONS.cloudPush, className: "dbemby-fab", handler: open115Modal },
+      { label: "115 推送", icon: UI_ICONS.cloudPush, className: "dbemby-fab", isPush115: true, handler: (btn, ev) => handleDetail115Push(btn, ev) },
       {
         label: "Emby",
         icon: UI_ICONS.emby,
@@ -9575,11 +10248,13 @@
         entry.handler(button, event);
       });
       if (entry.isPlayDirect) directPlayBtn = button;
+      if (entry.isPush115) detailDockPush115Btn = button;
       if (entry.isEmby) embyDockBtn = button;
       dock.append(button);
     }
     document.body.append(dock);
     if (detailCode) {
+      refreshDetailPrewarmBestMagnet(detailCode);
       if (directPlayBtn) {
         registerPlayButton(detailCode, directPlayBtn, true);
         if (getConfig().serverUrl) {
@@ -10095,6 +10770,9 @@
 
       const frag = document.createDocumentFragment();
       const playerName = getPlayerLabelFor(code);
+      const lockedBest = detailPrewarmedBest && codesEquivalent(detailPrewarmedBest.code, code) && detailPrewarmedBest.url
+        ? detailPrewarmedBest
+        : null;
       for (const item of rows) {
         const card = document.createElement("div");
         card.className = "dbemby-agg-item";
@@ -10109,6 +10787,17 @@
 
         const meta = document.createElement("div");
         meta.className = "dbemby-agg-item-meta";
+        const isLockedBest = Boolean(
+          lockedBest
+          && ((lockedBest.hash && item.hash && lockedBest.hash === item.hash) || lockedBest.url === item.maglink),
+        );
+        if (isLockedBest) {
+          const bestEl = document.createElement("span");
+          bestEl.className = "dbemby-badge is-best-pick";
+          bestEl.textContent = "★ 优选";
+          bestEl.title = `预热已锁定最优磁力${lockedBest.matchSummary ? `（${lockedBest.matchSummary}）` : ""} · 点击顶部 115/Emby/正片 立即推送`;
+          meta.append(bestEl);
+        }
         for (const src of item.sources) {
           const safeSrc = src.src && isSafeHttpOrRelativeUrl(src.src, { allowRelative: false }) ? src.src : "";
           const el = safeSrc ? document.createElement("a") : document.createElement("span");
@@ -10231,12 +10920,12 @@
     };
 
     const runSearch = async ({ refresh = false, engines = [] } = {}) => {
-      if (state.loading) return;
+      if (state.loading) return state.searchPromise;
       const cfg = getConfig();
       if (!cfg.serverUrl) {
         showToast("请先配置 dbemby-115 服务地址", "error");
         openSettingsModal();
-        return;
+        return null;
       }
       state.loading = true;
       state.error = "";
@@ -10251,57 +10940,65 @@
       }
       renderAggList();
 
-      try {
-        const res = await searchAggregatedMagnets(code, { refresh, engines });
-        if (aggPanelState !== state || !panel.isConnected) return;
-        const incomingSites = Array.isArray(res?.sites) ? res.sites : [];
-        for (const st of incomingSites) {
-          if (st && st.key) state.siteMap.set(st.key, st);
-        }
-        const incomingItems = Array.isArray(res?.items) ? res.items : [];
-        if (engines.length && state.remoteItems.length) {
-          // Merge retried engines' results with existing remote items
-          const byHash = new Map();
-          for (const prev of state.remoteItems) byHash.set(prev.hash || prev.maglink, prev);
-          for (const next of incomingItems) {
-            const k = next.hash || next.maglink;
-            if (!byHash.has(k)) {
-              byHash.set(k, next);
-            } else {
-              const cur = byHash.get(k);
-              const existingKeys = new Set(cur.sourceKeys || []);
-              for (const s of next.sources || []) {
-                if (!existingKeys.has(s.key)) {
-                  existingKeys.add(s.key);
-                  cur.sources = [...(cur.sources || []), s];
-                  cur.sourceKeys = [...existingKeys];
-                  cur.sourceCount = cur.sources.length;
+      const p = (async () => {
+        try {
+          const res = await searchAggregatedMagnets(code, { refresh, engines });
+          if (aggPanelState !== state || !panel.isConnected) return;
+          const incomingSites = Array.isArray(res?.sites) ? res.sites : [];
+          for (const st of incomingSites) {
+            if (st && st.key) state.siteMap.set(st.key, st);
+          }
+          const incomingItems = Array.isArray(res?.items) ? res.items : [];
+          if (engines.length && state.remoteItems.length) {
+            // Merge retried engines' results with existing remote items
+            const byHash = new Map();
+            for (const prev of state.remoteItems) byHash.set(prev.hash || prev.maglink, prev);
+            for (const next of incomingItems) {
+              const k = next.hash || next.maglink;
+              if (!byHash.has(k)) {
+                byHash.set(k, next);
+              } else {
+                const cur = byHash.get(k);
+                const existingKeys = new Set(cur.sourceKeys || []);
+                for (const s of next.sources || []) {
+                  if (!existingKeys.has(s.key)) {
+                    existingKeys.add(s.key);
+                    cur.sources = [...(cur.sources || []), s];
+                    cur.sourceKeys = [...existingKeys];
+                    cur.sourceCount = cur.sources.length;
+                  }
                 }
               }
             }
+            state.remoteItems = [...byHash.values()];
+          } else {
+            state.remoteItems = incomingItems;
           }
-          state.remoteItems = [...byHash.values()];
-        } else {
-          state.remoteItems = incomingItems;
+          state.searched = true;
+          state.lastElapsedMs = Number(res?.elapsedMs || 0);
+          state.lastCached = Boolean(res?.cached);
+        } catch (err) {
+          if (aggPanelState !== state || !panel.isConnected) return;
+          state.error = err.message || String(err);
+        } finally {
+          if (aggPanelState === state && panel.isConnected) {
+            state.loading = false;
+            state.searchPromise = null;
+            searchBtn.disabled = false;
+            retryFailedBtn.disabled = false;
+            searchBtn.innerHTML = `${UI_ICONS.refresh}<span>刷新聚合</span>`;
+            refreshDetailPrewarmBestMagnet(code, getMerged(), state.searched ? "merged" : "native");
+            renderAggList();
+          }
         }
-        state.searched = true;
-        state.lastElapsedMs = Number(res?.elapsedMs || 0);
-        state.lastCached = Boolean(res?.cached);
-      } catch (err) {
-        if (aggPanelState !== state || !panel.isConnected) return;
-        state.error = err.message || String(err);
-      } finally {
-        if (aggPanelState === state && panel.isConnected) {
-          state.loading = false;
-          searchBtn.disabled = false;
-          retryFailedBtn.disabled = false;
-          searchBtn.innerHTML = `${UI_ICONS.refresh}<span>刷新聚合</span>`;
-          renderAggList();
-        }
-      }
+      })();
+      state.searchPromise = p;
+      return p;
     };
 
     state.runSearch = runSearch;
+    state.getMerged = getMerged;
+    state.renderAggList = renderAggList;
 
     searchBtn.addEventListener("click", () => {
       runSearch({ refresh: state.searched });
@@ -10312,6 +11009,7 @@
       runSearch({ refresh: true, engines: failed });
     });
 
+    refreshDetailPrewarmBestMagnet(code, getMerged(), "native");
     renderAggList();
     if (effectiveMagnetAutoSearch() && getConfig().serverUrl) {
       runSearch({ refresh: false });
@@ -10823,16 +11521,19 @@
 
   function onServerMetaRefreshed() {
     syncTitleTranslations(false);
-    if (
-      aggPanelState
-      && aggPanelState.panel
-      && aggPanelState.panel.isConnected
-      && !aggPanelState.searched
-      && !aggPanelState.loading
-      && effectiveMagnetAutoSearch()
-      && typeof aggPanelState.runSearch === "function"
-    ) {
-      aggPanelState.runSearch({ refresh: false });
+    refreshDetailPrewarmBestMagnet();
+    if (aggPanelState && aggPanelState.panel && aggPanelState.panel.isConnected) {
+      if (typeof aggPanelState.renderAggList === "function") {
+        aggPanelState.renderAggList();
+      }
+      if (
+        !aggPanelState.searched
+        && !aggPanelState.loading
+        && effectiveMagnetAutoSearch()
+        && typeof aggPanelState.runSearch === "function"
+      ) {
+        aggPanelState.runSearch({ refresh: false });
+      }
     }
   }
 
