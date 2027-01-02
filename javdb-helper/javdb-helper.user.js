@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavDB 助手（预告 / VR / 短评 / 115 / Emby）
 // @namespace    https://github.com/tionmon/dbemby
-// @version      1.9.2
+// @version      1.9.3
 // @description  JavDB 作品页与列表页增强：Emby 一键并发预刮削与 STRM 极速入库、详情页自动预热、全屏沉浸海报墙、自定义列表卡片与过滤、外挂字幕 115 直传、演员百科与跨设备收藏屏蔽、4 站稳定磁力聚合、预告片/VR、标题翻译与 302 极速起播。
 // @author       tionmon
 // @match        https://javdb.com/*
@@ -398,6 +398,31 @@
   function chooseDefaultDownloadIndex(items, rules = null) {
     const best = chooseBestMagnetCandidate(items, rules);
     return best ? best.index : -1;
+  }
+
+  // Scheme A smart decision for cold list-card pushes:
+  // - If native JavDB already hits boolean/keyword Rule #1 (e.g. LTX / subtitle) with a valid-sized video -> 0ms extra wait.
+  // - If native missed Rule #1 or has no valid-sized video -> wait up to 2.5s total for 4-site aggregated pool.
+  // - If Rule #1 is comparative (size/date/sources/exclude) -> wait up to 1.2s total from click.
+  function assessNativeHitTopRule(nativeMags, rules = null) {
+    const activeRules = Array.isArray(rules) ? rules : getEffectiveMagnetPriorityRules();
+    const best = chooseBestMagnetCandidate(nativeMags, activeRules);
+    if (!best || !best.url || best.tier < 2) {
+      return { best, hitTopRule: false, waitBudgetMs: 2500, reason: "no_valid_native" };
+    }
+    if (!activeRules.length) {
+      return { best, hitTopRule: true, waitBudgetMs: 0, reason: "no_rules" };
+    }
+    const topRule = activeRules[0];
+    const matchTypes = new Set(["keyword", "subtitle", "uncensored", "hd", "vr", "native_first"]);
+    if (matchTypes.has(topRule.type)) {
+      const ev = evalMagnetRuleScore(best, topRule);
+      if (ev.score > 0) {
+        return { best, hitTopRule: true, waitBudgetMs: 0, reason: "hit_top_rule" };
+      }
+      return { best, hitTopRule: false, waitBudgetMs: 2500, reason: "missed_top_rule" };
+    }
+    return { best, hitTopRule: false, waitBudgetMs: 1200, reason: "comparative_top_rule" };
   }
 
   function base32ToHex(b32) {
@@ -8742,6 +8767,7 @@
         }
       }
       if (!job.embyOnly && !job.magnet) {
+        const fetchStart = Date.now();
         const cachedEntry = job.movieId ? cardMagnetsCache.get(String(job.movieId)) : null;
         const hasCachedMagnets = Boolean(cachedEntry && Date.now() - cachedEntry.at < 300000);
         const magnetEntryPromise = preStartedMagnetPromise
@@ -8749,6 +8775,23 @@
           : (job.movieId
             ? loadMagnetsForCard(job.movieId)
             : Promise.resolve({ magnets: getMagnets(), hints: null }));
+
+        // Scheme A: fire 4-site magnet aggregation IN PARALLEL from T=0ms when magnetAutoSearch is enabled!
+        const useSmartAgg = Boolean(baseUrl && effectiveMagnetAutoSearch());
+        let aggSettled = false;
+        let aggRemoteItems = [];
+        const aggPromise = useSmartAgg
+          ? searchAggregatedMagnets(job.code, { refresh: false })
+              .then((res) => {
+                aggRemoteItems = Array.isArray(res?.items) ? res.items : [];
+                aggSettled = true;
+                return aggRemoteItems;
+              })
+              .catch(() => {
+                aggSettled = true;
+                return [];
+              })
+          : null;
 
         // Emby fire-and-forget prewarm: NEVER block 115 offline submission on MTT scraping!
         // Server-side singleflight deduplicates this in-flight scrape with StartPreStageAsync.
@@ -8763,7 +8806,14 @@
         let magnets = [];
         if (!hasCachedMagnets && job.movieId) {
           // Only await fast 115 folder prep (~0.3s) in parallel with JavDB detail HTML (~0.6s)!
-          appendJobLog(job, job.embySync ? "并行抓取磁力、预建 115 目录并异步抢跑 Emby 刮削…" : "并行读取磁力并预建 115 目标目录…", 14, { silentSave: true });
+          appendJobLog(
+            job,
+            job.embySync
+              ? (useSmartAgg ? "并行抓取原生/多站磁力、预建 115 目录并异步抢跑 Emby 刮削…" : "并行抓取磁力、预建 115 目录并异步抢跑 Emby 刮削…")
+              : (useSmartAgg ? "并行读取原生/多站磁力并预建 115 目标目录…" : "并行读取磁力并预建 115 目标目录…"),
+            14,
+            { silentSave: true },
+          );
           const prepare115Promise = dbembyServerJson(baseUrl, cfg.token, "/api/push/prepare", {
             method: "POST",
             body: { code: job.code },
@@ -8783,13 +8833,47 @@
           }
         }
 
-        const defaultIdx = chooseDefaultDownloadIndex(magnets);
-        if (defaultIdx < 0 || !magnets[defaultIdx] || !magnets[defaultIdx].url) {
+        // Scheme A smart merge decision:
+        // - Already settled during native fetch -> 0ms extra wait, always merge full 4-site pool.
+        // - Native hit boolean/keyword Rule #1 -> 0ms extra wait, launch immediately.
+        // - Native missed Rule #1 or 0 valid videos -> wait up to 2.5s total from click for 4-site pool.
+        // - Comparative #1 rule (size/date) -> wait up to 1.2s total from click.
+        let usedMergedPool = false;
+        if (aggPromise) {
+          if (!aggSettled) {
+            const assess = assessNativeHitTopRule(magnets);
+            const remainMs = assess.waitBudgetMs - (Date.now() - fetchStart);
+            if (remainMs > 40) {
+              if (assess.reason === "missed_top_rule" || assess.reason === "no_valid_native") {
+                appendJobLog(job, "JavDB 未命中首优规则，等待 4 站聚合补全最优磁力…", 17, { silentSave: true });
+              }
+              await Promise.race([aggPromise, sleep(remainMs)]);
+            }
+          }
+          if (aggSettled && aggRemoteItems.length > 0) {
+            const merged = mergeAggregatedMagnets(magnets, aggRemoteItems);
+            magnets = mergedItemsToModalMagnets(merged);
+            usedMergedPool = true;
+          }
+        }
+
+        const bestPick = chooseBestMagnetCandidate(magnets);
+        if (!bestPick || !bestPick.url) {
           job.missingMagnet = true;
           throw new Error("未检测到可用的磁力或 ED2K 链接");
         }
-        job.magnet = magnets[defaultIdx].url;
-        appendJobLog(job, `自动优选：${magnets[defaultIdx].name}`, 20, { silentSave: true });
+        storePrewarmedWorkCandidates(job.code, magnets, {
+          movieId: job.movieId || "",
+          hints: job.hints || null,
+          source: usedMergedPool ? "merged" : "native",
+        });
+        job.magnet = bestPick.url;
+        appendJobLog(
+          job,
+          `${usedMergedPool ? "多站聚合优选" : "自动优选"}：${bestPick.name}${bestPick.matchSummary ? ` (${bestPick.matchSummary})` : ""}`,
+          20,
+          { silentSave: true },
+        );
       }
 
       const endpoint = job.embySync ? "/api/emby/ingest" : "/api/push";
