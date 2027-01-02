@@ -11,7 +11,7 @@
 - **内置三步 DMM / FANZA 预告片数据库与视频代理**：SQLite WAL 持久化 `trailer_prefixes`（内置 50+ 实测厂牌前缀 + 生僻新厂牌自动学习）与 `trailer_items`（永久 `code → content_id` + 15 分钟热缓存 + `singleflight` 去重），热命中 `< 3ms`；支持可选上游代理与防 SSRF 的 `/api/trailer/video` Range+CORS 视频流代理。
 - **动态运行时设置与一键更新油猴脚本**：`/admin` 控制台支持热修改归档根目录、小文件阈值、挂起/轮询间隔、DMM 代理、控制台默认播放器协议（`mpv` / `mpv-handler` / `potplayer` / `vlc`），并内置 `/javdb-helper.user.js` 托管入口一键唤起 Tampermonkey 安装/更新。
 - **全套安全护栏**：`POST /api/upsert`、`POST /api/sync`、`GET/PUT /api/settings` 等写/管理接口统一要求 Bearer Token 鉴权；302 播放遇到 115 明确删除（`70005` 等）自动清理脏索引；失败离线任务自动清理任务记录。
-- **100% 兼容 `JavDB 助手 v1.0.0`（及旧版 MCP 兼容层）**：内置 `/api/push`、`/api/jobs`、`/api/trailer`、`/api/lookup`、`/p/{pickcode}/{filename}`、`/m3u/{code}.m3u` 与 `/mcp-server`。
+- **100% 兼容 `JavDB 助手 v0.1.0`（及旧版 MCP 兼容层）**：内置 `/api/push`、`/api/jobs`、`/api/trailer`、`/api/lookup`、`/p/{pickcode}/{filename}`、`/m3u/{code}.m3u` 与 `/mcp-server`。
 - **面向未来 Open API 解耦**：底层全部面向 `drive.DriveClient` 接口编程，后续可零改动插入 `OpenAPIClient`。
 
 ## 编译与部署

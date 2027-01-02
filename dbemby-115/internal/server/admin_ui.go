@@ -1886,7 +1886,7 @@ const adminHTML = `<!doctype html>
       <div class="brand">
         <span class="brand-mark">115</span>
         <span class="brand-title">dbemby-115</span>
-        <span id="verPill" class="brand-ver">v1.1.0</span>
+        <span id="verPill" class="brand-ver">v0.1.0</span>
       </div>
 
       <nav class="nav" aria-label="控制台板块">

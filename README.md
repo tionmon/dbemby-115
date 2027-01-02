@@ -1,6 +1,6 @@
 # dbemby-115
 
-超轻量、低内存、高性能的 **Go 单二进制 115 网盘推送 + PickCode 直转 302 极速起播网关 + JavDB 浏览器油猴助手 + MPV 播放记录同步套件**（`v1.7.0`）。
+超轻量、低内存、高性能的 **Go 单二进制 115 网盘推送 + PickCode 直转 302 极速起播网关 + Emby 极速 STRM 并发入库 + JavDB 浏览器油猴助手 + MPV 播放记录同步套件**（`v0.1.0`）。
 
 无需依赖 WebDAV 与重型 Docker 容器，单进程常驻内存仅 **~15–20 MB**，提供从 JavDB 沉浸浏览、多站磁力聚合、一键 115 离线整理入库，到本地 MPV / PotPlayer / VLC 毫秒级 302 直链起播与断点续播的完整闭环。
 
@@ -11,7 +11,7 @@
 | 目录 | 说明 | 文档 |
 |---|---|---|
 | [`dbemby-115/`](dbemby-115/) | Go 单二进制核心服务端：115 Cookie 驱动、直落推送队列与慢速挂起、PickCode 302 网关、媒体库画廊/分组/元数据合并、DMM 预告片库与流式代理、4 站磁力聚合、中文字幕搜索直传、标题翻译、播放记录与 WebUI 控制台 | [dbemby-115/README.md](dbemby-115/README.md) |
-| [`javdb-helper/`](javdb-helper/) | JavDB 油猴脚本（`v1.7.0`）：沉浸海报墙模式、卡片布局定制、封面高清悬浮预览、已入库秒播、多站磁力聚合、标题/划词翻译、演员百科与跨设备收藏/屏蔽、外挂字幕 115 直传、DMM Cloudflare Worker 代理与自动化单测 | [javdb-helper/README.md](javdb-helper/README.md) |
+| [`javdb-helper/`](javdb-helper/) | JavDB 油猴脚本（`v0.1.0`）：沉浸海报墙模式、卡片布局定制、封面高清悬浮预览、已入库秒播、多站磁力聚合、自定义多规则磁力择优、详情页/预告片全流程预热、一键 115+MPV+Emby 并发入库、标题/划词翻译、演员百科与跨设备收藏/屏蔽、外挂字幕 115 直传 | [javdb-helper/README.md](javdb-helper/README.md) |
 | [`dbemby-playlog/`](dbemby-playlog/) | 本地 Windows MPV 播放记录同步客户端（`dbemby-playlog.lua` + 无黑窗单实例锁 `playlog-flush.exe`），支持快进瞬关零丢失与自动断点续播 | [dbemby-playlog/README.md](dbemby-playlog/README.md) |
 
 ---
@@ -25,7 +25,7 @@
 - **现代 WebUI 控制台（`/admin`）**：提供「概览」「媒体库画廊（直链封面/年份/演员/标签/自定义分组/NSFW 开关/手动指定 DMM）」「播放记录（实时 SSE/分页/5 字段 Cron 自动清理）」「推送队列（在线换链重推）」「媒体索引」「预告片库」「系统与账号（防互踢冷门通道扫码登录/手动导入 Cookie）」七大板块。
 - **安全与稳定**：可信来源 CORS/CSRF 校验、管理接口 Bearer Token 鉴权、未入库 `/p/` 防探测、SSRF 重定向校验、SSE 与长轮询毫秒级优雅关停。
 
-### 2. 油猴脚本 `javdb-helper`（`v1.7.0`）
+### 2. 油猴脚本 `javdb-helper`（`v0.1.0`）
 - **全屏沉浸海报墙 + 悬浮控制条**：打破原生排版约束，纯海报高密度浏览，右侧常驻液态玻璃翻页胶囊（单击展开收起工具栏、双击一键切换沉浸模式），支持可折叠 `#tags` / 演员筛选栏。
 - **极速交互体验**：`getConfig()` 内存缓存、`IntersectionObserver` 视口渐进升清封面、GPU `translate3d` + `rAF` 零回流悬浮大图预览、前台单连接长轮询跨标签页广播。
 - **全能工作流**：已入库右上角勋章与秒播、2D / VR 独立播放器协议跳转、多窗口开关、详情页默认 4 站稳定磁力聚合、Google / OpenAI 标题与划词翻译、演员百科弹窗与跨设备收藏/屏蔽、迅雷/SubtitleCat 外挂字幕搜索与一键上传 115。

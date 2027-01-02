@@ -194,7 +194,7 @@ node .\test-mcp.mjs       # 真实 115lite MCP 只读检查 + 真实多 P 文件
 
 ## 文件
 
-- `javdb-helper.user.js`：油猴脚本本体（`v0.6.0`）
+- `javdb-helper.user.js`：油猴脚本本体（`v0.1.0`）
 - `javdb-play-server.py`：部署在 LE 宿主机 `/opt/javdb-play/server.py` 的 `systemd` 常驻索引与 302 播放服务（默认端口 `11512`，零第三方依赖）
 - `dmm-proxy-worker.js`：可选部署的 Cloudflare Worker DMM 预告代理模板（支持 GraphQL 与视频流代理）
 - `test-logic.mjs`：纯逻辑测试
