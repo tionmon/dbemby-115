@@ -19,7 +19,7 @@ import (
 
 const (
 	maxRetainedDoneJobs = 30
-	preparedFolderTTL   = 60 * time.Second
+	preparedFolderTTL   = 5 * time.Minute
 )
 
 type preparedFolder struct {

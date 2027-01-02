@@ -81,7 +81,7 @@ const (
 	folderCacheMaxSize  = 2048
 	authStatusCacheTTL  = 10 * time.Second
 	offlineSignTTL      = 4 * time.Minute
-	emptyDirTrackTTL    = 90 * time.Second
+	emptyDirTrackTTL    = 5 * time.Minute
 	offlineTrackTTL     = 5 * time.Minute
 	offlineProbeMaxAge  = 90 * time.Second
 	offlineProbeMinGap  = 400 * time.Millisecond

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavDB 助手（预告 / VR / 短评 / 115 / Emby）
 // @namespace    https://github.com/tionmon/dbemby
-// @version      1.9.0
+// @version      1.9.1
 // @description  JavDB 作品页与列表页增强：Emby 一键并发预刮削与 STRM 极速入库、详情页自动预热、全屏沉浸海报墙、自定义列表卡片与过滤、外挂字幕 115 直传、演员百科与跨设备收藏屏蔽、4 站稳定磁力聚合、预告片/VR、标题翻译与 302 极速起播。
 // @author       tionmon
 // @match        https://javdb.com/*
@@ -6216,6 +6216,19 @@
       found = extractJavdbPreviewFromDoc(document, location.origin);
     }
     if (!found && targetMovieId) {
+      const cachedCard = cardMagnetsCache.get(targetMovieId);
+      if (cachedCard && cachedCard.nativePreview && cachedCard.nativePreview.url && Date.now() - cachedCard.at < 300000) {
+        found = cachedCard.nativePreview;
+      } else if (cardMagnetsInflight.has(targetMovieId)) {
+        try {
+          const inflightEntry = await cardMagnetsInflight.get(targetMovieId);
+          if (inflightEntry && inflightEntry.nativePreview && inflightEntry.nativePreview.url) {
+            found = inflightEntry.nativePreview;
+          }
+        } catch (_) {}
+      }
+    }
+    if (!found && targetMovieId) {
       try {
         const pageUrl = `${location.origin}/v/${encodeURIComponent(targetMovieId)}`;
         const resp = await gmRequest({
@@ -6257,6 +6270,12 @@
       showToast("没有识别到当前作品的番号", "error");
       return;
     }
+    // Full background prewarm on trailer playback (120ms stagger so trailer video gets first socket priority):
+    // warms 115 folder + Emby MTT scrape + JavDB magnets/hints + 4-site magnet aggregation + optimal magnet lock!
+    const prewarmMovieId = requestedMovieId || (codesEquivalent(getPageCode(), code) ? getMovieId() : "");
+    setTimeout(() => {
+      triggerFullWorkPrewarm({ code, movieId: prewarmMovieId, reason: "trailer" });
+    }, 120);
     const myReq = ++trailerRequestSeq;
     const loading = openLoadingModal("预告片", `正在查询 ${code} 的预告片…`);
     const isStale = () => myReq !== trailerRequestSeq || loading.isClosed();
@@ -7064,6 +7083,7 @@
           if (st && (st.hasRunningOrQueued || st.hasSuspended)) ensureServerJobsWatch(nextBase, st);
         }).catch(() => {});
       }
+      reRankPrewarmedWorks();
       refreshDetailPrewarmBestMagnet();
       if (aggPanelState && typeof aggPanelState.renderAggList === "function") aggPanelState.renderAggList();
       refreshCurrentPagePlayIndicators(true);
@@ -7135,7 +7155,7 @@
     const key = String(movieId || "");
     if (!key) throw new Error("缺少影片 ID");
     const cached = cardMagnetsCache.get(key);
-    if (cached && Date.now() - cached.at < 120000) return cached;
+    if (cached && Date.now() - cached.at < 300000) return cached;
     if (cardMagnetsInflight.has(key)) return cardMagnetsInflight.get(key);
     const reqPromise = (async () => {
       const url = `${location.origin}/v/${encodeURIComponent(key)}`;
@@ -7164,9 +7184,10 @@
       const entry = {
         magnets: extractMagnetsFromDocument(doc),
         hints: extractDetailPageHints(doc),
+        nativePreview: extractJavdbPreviewFromDoc(doc, response.finalUrl || url),
         at: Date.now(),
       };
-      if (entry.magnets.length > 0) {
+      if (entry.magnets.length > 0 || entry.hints || entry.nativePreview) {
         cardMagnetsCache.set(key, entry);
         if (cardMagnetsCache.size > 100) {
           cardMagnetsCache.delete(cardMagnetsCache.keys().next().value);
@@ -7180,6 +7201,23 @@
     return reqPromise;
   }
 
+  function mergedItemsToModalMagnets(merged) {
+    return (Array.isArray(merged) ? merged : []).map((m) => ({
+      url: m.maglink,
+      type: m.isEd2k ? "ed2k" : "magnet",
+      name: m.title,
+      size: m.size,
+      sizeBytes: m.sizeBytes,
+      files: m.files,
+      date: m.date,
+      dateMs: m.dateMs,
+      tags: m.tags,
+      hasNative: m.hasNative,
+      sourceCount: m.sourceCount,
+      sources: m.sources,
+    }));
+  }
+
   function getDetailModalMagnets(code = "") {
     const targetCode = code || getPageCode();
     if (
@@ -7188,20 +7226,7 @@
       && (!targetCode || codesEquivalent(aggPanelState.code, targetCode))
       && typeof aggPanelState.getMerged === "function"
     ) {
-      return aggPanelState.getMerged().map((m) => ({
-        url: m.maglink,
-        type: m.isEd2k ? "ed2k" : "magnet",
-        name: m.title,
-        size: m.size,
-        sizeBytes: m.sizeBytes,
-        files: m.files,
-        date: m.date,
-        dateMs: m.dateMs,
-        tags: m.tags,
-        hasNative: m.hasNative,
-        sourceCount: m.sourceCount,
-        sources: m.sources,
-      }));
+      return mergedItemsToModalMagnets(aggPanelState.getMerged());
     }
     return getMagnets();
   }
@@ -8695,8 +8720,23 @@
     job.submittingToServer = true;
     try {
       if (!job.embyOnly && !job.magnet) {
+        const preInflight = getPrewarmedInflightForCode(job.code);
+        if (preInflight) {
+          appendJobLog(job, "正在衔接预告片预热中的多站磁力择优…", 14, { silentSave: true });
+          try { await Promise.race([preInflight, sleep(3500)]); } catch (_) {}
+        }
+        const preReady = getPrewarmedBestForCode(job.code);
+        if (preReady && preReady.url) {
+          job.magnet = preReady.url;
+          if (preReady.hints) {
+            job.hints = { ...preReady.hints, ...(job.hints || {}) };
+          }
+          appendJobLog(job, `预热最优命中：${preReady.name}${preReady.matchSummary ? ` (${preReady.matchSummary})` : ""}`, 20, { silentSave: true });
+        }
+      }
+      if (!job.embyOnly && !job.magnet) {
         const cachedEntry = job.movieId ? cardMagnetsCache.get(String(job.movieId)) : null;
-        const hasCachedMagnets = Boolean(cachedEntry && Date.now() - cachedEntry.at < 120000);
+        const hasCachedMagnets = Boolean(cachedEntry && Date.now() - cachedEntry.at < 300000);
         const magnetEntryPromise = preStartedMagnetPromise
           ? Promise.resolve(preStartedMagnetPromise).then((m) => (Array.isArray(m) ? { magnets: m, hints: null } : m))
           : (job.movieId
@@ -9172,6 +9212,18 @@
         return;
       }
       const playerName = getPlayerLabelFor(targetCode, null, "", cfg);
+      const prewarmed = getPrewarmedBestForCode(targetCode);
+      if (prewarmed && prewarmed.url) {
+        enqueuePushJob({
+          code: targetCode,
+          magnet: prewarmed.url,
+          autoPlay: true,
+          hints: prewarmed.hints || null,
+          context: context || { code: targetCode },
+          initialNote: `预热最优直推：${prewarmed.name}${prewarmed.matchSummary ? ` (${prewarmed.matchSummary})` : ""}`,
+        });
+        return;
+      }
       if (context && context.movieId) {
         // List card auto-mode: enqueue directly in right-side floating tray with zero modal!
         enqueuePushJob({
@@ -9183,35 +9235,24 @@
         });
         return;
       }
-      // Detail page auto-mode: use prewarmed optimal magnet immediately with zero modal!
-      const prewarmed = getPrewarmedBestMagnet(targetCode);
-      if (prewarmed && prewarmed.url) {
+      // Detail page fallback when prewarm had no magnets
+      const magnets = getMagnets();
+      const idx = chooseDefaultDownloadIndex(magnets);
+      if (idx >= 0 && magnets[idx] && magnets[idx].url) {
         enqueuePushJob({
           code: targetCode,
-          magnet: prewarmed.url,
+          magnet: magnets[idx].url,
           autoPlay: true,
           context: { code: targetCode },
-          initialNote: `预热最优直推：${prewarmed.name}${prewarmed.matchSummary ? ` (${prewarmed.matchSummary})` : ""}`,
+          initialNote: `自动优选：${magnets[idx].name}`,
         });
       } else {
-        const magnets = getMagnets();
-        const idx = chooseDefaultDownloadIndex(magnets);
-        if (idx >= 0 && magnets[idx] && magnets[idx].url) {
-          enqueuePushJob({
-            code: targetCode,
-            magnet: magnets[idx].url,
-            autoPlay: true,
-            context: { code: targetCode },
-            initialNote: `自动优选：${magnets[idx].name}`,
-          });
-        } else {
-          open115Modal({
-            context: { code: targetCode },
-            magnets,
-            autoPlayAfterPush: true,
-            notice: `未在索引中找到 ${targetCode}，且页面未检测到可用磁力链接；请手动粘贴后推送，完成后将自动入库并唤起 ${playerName}。`,
-          });
-        }
+        open115Modal({
+          context: { code: targetCode },
+          magnets,
+          autoPlayAfterPush: true,
+          notice: `未在索引中找到 ${targetCode}，且页面未检测到可用磁力链接；请手动粘贴后推送，完成后将自动入库并唤起 ${playerName}。`,
+        });
       }
     };
 
@@ -9249,11 +9290,16 @@
       let magnets = [];
       let fetchError = "";
       if (context && context.movieId) {
-        try {
-          const entry = await loadMagnetsForCard(context.movieId);
-          magnets = entry.magnets || [];
-        } catch (error) {
-          fetchError = error.message || String(error);
+        const preEntry = getPrewarmedWorkEntry(targetCode);
+        if (preEntry && Array.isArray(preEntry.magnets) && preEntry.magnets.length) {
+          magnets = preEntry.magnets;
+        } else {
+          try {
+            const entry = await loadMagnetsForCard(context.movieId);
+            magnets = entry.magnets || [];
+          } catch (error) {
+            fetchError = error.message || String(error);
+          }
         }
       } else {
         magnets = getDetailModalMagnets(targetCode);
@@ -9441,10 +9487,10 @@
       const inLib = Boolean(lib && lib.found && lib.record);
       const embyAuto = effectiveEmbyAutoPlay();
       const playerName = getPlayerLabelFor(code, lib && lib.record ? lib.record : null);
-      const preBest = isDock && detailPrewarmedBest && codesEquivalent(detailPrewarmedBest.code, code) && detailPrewarmedBest.url
-        ? detailPrewarmedBest
-        : null;
-      const preNote = preBest ? `\n已预选最优磁力：${preBest.name}${preBest.matchSummary ? ` · ${preBest.matchSummary}` : ""}` : "";
+      const preBest = getPrewarmedBestForCode(code);
+      const preNote = preBest && preBest.url
+        ? `\n已预选最优磁力（${preBest.source === "merged" ? "多站聚合" : "原生"}）：${preBest.name}${preBest.matchSummary ? ` · ${preBest.matchSummary}` : ""}`
+        : "";
       if (inLib) {
         button.title = embyAuto
           ? `已在 115 库 · 点击立即用 ${playerName} 开播并并发生成 STRM 入库 Emby`
@@ -9536,8 +9582,129 @@
     return Object.keys(hints).length ? hints : null;
   }
 
+  const WORK_PREWARM_TTL_MS = 5 * 60 * 1000;
+  const prewarmedWorkMap = new Map(); // canonicalCode -> { code, movieId, url, hash, name, size, sizeBytes, matchSummary, source, poolCount, magnets, hints, at }
+  const prewarmedWorkInflight = new Map(); // canonicalCode -> Promise
+  const fullPrewarmCooldownMap = new Map(); // canonicalCode -> timestamp
   let detailPrewarmedBest = null; // { code, url, hash, name, size, sizeBytes, matchSummary, source, poolCount, at }
   let detailDockPush115Btn = null;
+
+  function storePrewarmedWorkCandidates(rawCode, candidates, { movieId = "", hints = null, source = "native" } = {}) {
+    let norm;
+    let canon;
+    try {
+      norm = normalizeCodeInput(rawCode);
+      canon = playCodeKey(norm);
+    } catch (_) {
+      return null;
+    }
+    const prev = prewarmedWorkMap.get(canon) || null;
+    const list = Array.isArray(candidates) ? candidates : [];
+    const modalMagnets = list.map((m) => (m && m.maglink && !m.url
+      ? {
+          url: m.maglink,
+          type: m.isEd2k ? "ed2k" : "magnet",
+          name: m.title,
+          size: m.size,
+          sizeBytes: m.sizeBytes,
+          files: m.files,
+          date: m.date,
+          dateMs: m.dateMs,
+          tags: m.tags,
+          hasNative: m.hasNative,
+          sourceCount: m.sourceCount,
+          sources: m.sources,
+        }
+      : m));
+    const best = chooseBestMagnetCandidate(modalMagnets);
+    const mergedHints = hints ? { ...(prev?.hints || {}), ...hints } : (prev?.hints || null);
+    const entry = {
+      code: norm,
+      movieId: String(movieId || prev?.movieId || ""),
+      url: best && best.url ? best.url : "",
+      hash: best && best.url ? (best.hash || magnetHashOf(best.url)) : "",
+      name: best ? best.name : "",
+      size: best ? best.size : "",
+      sizeBytes: best ? best.sizeBytes : 0,
+      matchSummary: best ? (best.matchSummary || "") : "",
+      source: source || prev?.source || "native",
+      poolCount: modalMagnets.length,
+      magnets: modalMagnets,
+      hints: mergedHints,
+      at: Date.now(),
+    };
+    prewarmedWorkMap.delete(canon);
+    prewarmedWorkMap.set(canon, entry);
+    if (prewarmedWorkMap.size > 60) {
+      prewarmedWorkMap.delete(prewarmedWorkMap.keys().next().value);
+    }
+    if (getMovieId() && codesEquivalent(getPageCode(), norm)) {
+      detailPrewarmedBest = entry;
+      updateDetailDockPrewarmTooltips();
+    } else {
+      refreshTrackedEmbyButtonTitles();
+    }
+    return entry;
+  }
+
+  function getPrewarmedWorkEntry(rawCode) {
+    if (!rawCode) return null;
+    let canon;
+    try {
+      canon = playCodeKey(rawCode);
+    } catch (_) {
+      return null;
+    }
+    const entry = prewarmedWorkMap.get(canon);
+    if (!entry) return null;
+    if (Date.now() - entry.at > WORK_PREWARM_TTL_MS) {
+      prewarmedWorkMap.delete(canon);
+      return null;
+    }
+    return entry;
+  }
+
+  function getPrewarmedInflightForCode(rawCode) {
+    if (!rawCode) return null;
+    try {
+      return prewarmedWorkInflight.get(playCodeKey(rawCode)) || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function getPrewarmedBestForCode(rawCode) {
+    if (!rawCode) return null;
+    if (getMovieId() && detailPrewarmedBest && codesEquivalent(detailPrewarmedBest.code, rawCode) && detailPrewarmedBest.url) {
+      return detailPrewarmedBest;
+    }
+    const entry = getPrewarmedWorkEntry(rawCode);
+    if (entry && entry.url) return entry;
+    if (getMovieId() && codesEquivalent(getPageCode(), rawCode)) {
+      const fresh = refreshDetailPrewarmBestMagnet(rawCode);
+      return fresh && fresh.url ? fresh : null;
+    }
+    return null;
+  }
+
+  function reRankPrewarmedWorks() {
+    const now = Date.now();
+    for (const [canon, entry] of [...prewarmedWorkMap.entries()]) {
+      if (now - entry.at > WORK_PREWARM_TTL_MS) {
+        prewarmedWorkMap.delete(canon);
+        continue;
+      }
+      if (Array.isArray(entry.magnets) && entry.magnets.length) {
+        const best = chooseBestMagnetCandidate(entry.magnets);
+        entry.url = best && best.url ? best.url : "";
+        entry.hash = best && best.url ? (best.hash || magnetHashOf(best.url)) : "";
+        entry.name = best ? best.name : "";
+        entry.size = best ? best.size : "";
+        entry.sizeBytes = best ? best.sizeBytes : 0;
+        entry.matchSummary = best ? (best.matchSummary || "") : "";
+      }
+    }
+  }
 
   function updateDetailDockPrewarmTooltips() {
     if (!getMovieId()) return;
@@ -9587,45 +9754,15 @@
         src = "native";
       }
     }
-    const best = chooseBestMagnetCandidate(pool);
-    if (!best || !best.url) {
-      detailPrewarmedBest = {
-        code: norm,
-        url: "",
-        hash: "",
-        name: "",
-        size: "",
-        sizeBytes: 0,
-        matchSummary: "",
-        source: src || "native",
-        poolCount: Array.isArray(pool) ? pool.length : 0,
-        at: Date.now(),
-      };
-    } else {
-      detailPrewarmedBest = {
-        code: norm,
-        url: best.url,
-        hash: best.hash || magnetHashOf(best.url),
-        name: best.name,
-        size: best.size,
-        sizeBytes: best.sizeBytes,
-        matchSummary: best.matchSummary || "",
-        source: src || "native",
-        poolCount: Array.isArray(pool) ? pool.length : 0,
-        at: Date.now(),
-      };
-    }
-    updateDetailDockPrewarmTooltips();
-    return detailPrewarmedBest;
+    return storePrewarmedWorkCandidates(norm, pool, {
+      movieId: getMovieId(),
+      hints: extractDetailPageHints(),
+      source: src || "native",
+    });
   }
 
   function getPrewarmedBestMagnet(code) {
-    if (!getMovieId() || !code) return null;
-    if (detailPrewarmedBest && codesEquivalent(detailPrewarmedBest.code, code) && detailPrewarmedBest.url) {
-      return detailPrewarmedBest;
-    }
-    const fresh = refreshDetailPrewarmBestMagnet(code);
-    return fresh && fresh.url ? fresh : null;
+    return getPrewarmedBestForCode(code);
   }
 
   async function handleDetail115Push(triggerButton = null, event = null) {
@@ -9681,54 +9818,155 @@
     });
   }
 
-  function scheduleEmbyDetailPrewarm(code) {
-    if (!code || !getMovieId()) return;
-    // Immediately lock optimal magnet from native DOM during detail-page prewarm!
-    refreshDetailPrewarmBestMagnet(code);
+  function scheduleWorkServerPrewarm(code, { hints = null, requireDetailPage = false } = {}) {
+    if (!code) return Promise.resolve(null);
+    if (requireDetailPage && !getMovieId()) return Promise.resolve(null);
     const cfg = getConfig();
     const base = normalizeServerUrl(cfg.serverUrl);
-    if (!base || !cfg.token) return;
+    if (!base || !cfg.token) return Promise.resolve(null);
     let norm;
     try {
       norm = normalizeCodeInput(code);
     } catch (_) {
-      return;
+      return Promise.resolve(null);
     }
-    if (!codesEquivalent(getPageCode(), norm)) return;
+    if (requireDetailPage && !codesEquivalent(getPageCode(), norm)) return Promise.resolve(null);
     const lastAt = embyPrewarmCooldownMap.get(norm) || 0;
-    if (Date.now() - lastAt < 90000) return;
+    if (Date.now() - lastAt < 90000) return Promise.resolve(null);
     const run = async () => {
       if (!serverRuntimeMeta.loaded) {
         await refreshServerMeta(base);
       }
-      // Guard against Turbo/PJAX navigation while /health was in flight so we never attach Page B's hints to Page A!
-      if (!codesEquivalent(getPageCode(), norm)) return;
+      if (requireDetailPage && !codesEquivalent(getPageCode(), norm)) return null;
       embyPrewarmCooldownMap.set(norm, Date.now());
       if (embyPrewarmCooldownMap.size > 120) {
         embyPrewarmCooldownMap.delete(embyPrewarmCooldownMap.keys().next().value);
       }
       if (!serverRuntimeMeta.embyEnabled) {
-        // Pure 115 mode: still pre-create 115 target folder during detail-page prewarm so click-to-push skips EnsurePath!
         await dbembyServerJson(base, cfg.token, "/api/push/prepare", {
           method: "POST",
           body: { code: norm },
           timeout: 6000,
         });
-        return;
+        return null;
       }
-      const hints = extractDetailPageHints();
       const res = await dbembyServerJson(base, cfg.token, "/api/emby/prewarm", {
         method: "POST",
-        body: { code: norm, prepare115: true, hints },
+        body: { code: norm, prepare115: true, hints: hints || (requireDetailPage ? extractDetailPageHints() : null) },
         timeout: 12000,
       });
       if (res && res.emby) {
         setEmbyStatusCache(norm, res.emby);
       }
+      return res;
     };
-    run().catch(() => {
+    return run().catch(() => {
       embyPrewarmCooldownMap.delete(norm);
+      return null;
     });
+  }
+
+  // Complete work prewarm triggered on trailer playback (list card OR detail page):
+  // concurrently warms 115/Emby status + 302 link, 115 landing folder + Emby MTT scrape,
+  // JavDB detail magnets & metadata hints, and 4-site aggregated magnet selection!
+  function triggerFullWorkPrewarm({ code, movieId = "", hints = null, reason = "trailer" } = {}) {
+    if (!code) return null;
+    let norm;
+    let canon;
+    try {
+      norm = normalizeCodeInput(code);
+      canon = playCodeKey(norm);
+    } catch (_) {
+      return null;
+    }
+    const existingInflight = prewarmedWorkInflight.get(canon);
+    if (existingInflight) return existingInflight;
+    const lastFull = fullPrewarmCooldownMap.get(canon) || 0;
+    const cachedWork = getPrewarmedWorkEntry(norm);
+    if (Date.now() - lastFull < 90000 && cachedWork && cachedWork.url) {
+      return Promise.resolve(cachedWork);
+    }
+    fullPrewarmCooldownMap.set(canon, Date.now());
+    if (fullPrewarmCooldownMap.size > 120) {
+      fullPrewarmCooldownMap.delete(fullPrewarmCooldownMap.keys().next().value);
+    }
+
+    const cfg = getConfig();
+    const onThisDetail = Boolean(getMovieId() && codesEquivalent(getPageCode(), norm));
+    const targetMovieId = String(movieId || (onThisDetail ? getMovieId() : "") || "").trim();
+
+    const p = (async () => {
+      // Lane 1: Lookup 115 + Emby status (and warm 302 link if already in 115!)
+      if (cfg.serverUrl) {
+        lookupPlayMedia(norm, { prewarm: true }).catch(() => null);
+      }
+
+      // Lane 2: Server-side prewarm (115 landing folder + Emby bucket dirs + MTT metadata scrape + trailer DB)
+      const detailHints = hints || (onThisDetail ? extractDetailPageHints() : null);
+      scheduleWorkServerPrewarm(norm, { hints: detailHints, requireDetailPage: false });
+
+      // Lane 3 + Lane 4: Native magnets (+ detail hints) AND 4-site aggregated search in parallel -> optimal magnet lock!
+      if (onThisDetail) {
+        refreshDetailPrewarmBestMagnet(norm);
+        if (
+          aggPanelState
+          && codesEquivalent(aggPanelState.code, norm)
+          && !aggPanelState.searched
+          && !aggPanelState.loading
+          && effectiveMagnetAutoSearch()
+          && cfg.serverUrl
+          && typeof aggPanelState.runSearch === "function"
+        ) {
+          await aggPanelState.runSearch({ refresh: false }).catch(() => null);
+        }
+        return getPrewarmedWorkEntry(norm);
+      }
+
+      const nativePromise = targetMovieId
+        ? loadMagnetsForCard(targetMovieId)
+            .then((entry) => {
+              const nativeMags = (entry && entry.magnets) || [];
+              const nativeHints = (entry && entry.hints) || detailHints;
+              storePrewarmedWorkCandidates(norm, nativeMags, {
+                movieId: targetMovieId,
+                hints: nativeHints,
+                source: "native",
+              });
+              return { magnets: nativeMags, hints: nativeHints };
+            })
+            .catch(() => ({ magnets: [], hints: detailHints }))
+        : Promise.resolve({ magnets: [], hints: detailHints });
+
+      const aggPromise = (cfg.serverUrl && effectiveMagnetAutoSearch())
+        ? searchAggregatedMagnets(norm, { refresh: false })
+            .then((res) => (Array.isArray(res?.items) ? res.items : []))
+            .catch(() => [])
+        : Promise.resolve(null);
+
+      const [nativeRes, remoteItems] = await Promise.all([nativePromise, aggPromise]);
+      if (Array.isArray(remoteItems) && (remoteItems.length > 0 || nativeRes.magnets.length > 0)) {
+        const merged = mergeAggregatedMagnets(nativeRes.magnets, remoteItems);
+        const modalMags = mergedItemsToModalMagnets(merged);
+        storePrewarmedWorkCandidates(norm, modalMags, {
+          movieId: targetMovieId,
+          hints: nativeRes.hints,
+          source: remoteItems.length > 0 ? "merged" : "native",
+        });
+      }
+      return getPrewarmedWorkEntry(norm);
+    })().finally(() => {
+      prewarmedWorkInflight.delete(canon);
+    });
+
+    prewarmedWorkInflight.set(canon, p);
+    return p;
+  }
+
+  function scheduleEmbyDetailPrewarm(code) {
+    if (!code || !getMovieId()) return;
+    // Immediately lock optimal magnet from native DOM during detail-page prewarm!
+    refreshDetailPrewarmBestMagnet(code);
+    scheduleWorkServerPrewarm(code, { requireDetailPage: true });
   }
 
   async function handleEmbyAction(code, context = null, triggerButton = null, event = null) {
@@ -9827,6 +10065,29 @@
 
     // 4. Case B: Neither in 115 nor in Emby -> parallel 115 push (+ optional auto-play) + Emby MTT pre-scrape!
     if (cfg.playMissingBehavior === "auto") {
+      // Check unified prewarmed optimal magnet first (covers BOTH detail-page prewarm AND trailer-click prewarm on list cards!)
+      let prewarmed = getPrewarmedBestForCode(targetCode);
+      if ((!prewarmed || !prewarmed.url) && aggPanelState && codesEquivalent(aggPanelState.code, targetCode) && aggPanelState.loading && aggPanelState.searchPromise) {
+        try {
+          await Promise.race([aggPanelState.searchPromise, sleep(4000)]);
+        } catch (_) {}
+        prewarmed = getPrewarmedBestForCode(targetCode);
+      }
+      if (prewarmed && prewarmed.url) {
+        enqueuePushJob({
+          code: targetCode,
+          magnet: prewarmed.url,
+          autoPlay: shouldAutoPlay,
+          embySync: true,
+          hints: prewarmed.hints || hints,
+          forceRescrape,
+          context: context || { code: targetCode },
+          initialNote: shouldAutoPlay
+            ? `预热最优直推 Emby 并自动起播：${prewarmed.name}${prewarmed.matchSummary ? ` (${prewarmed.matchSummary})` : ""}`
+            : `预热最优直推 Emby：${prewarmed.name}${prewarmed.matchSummary ? ` (${prewarmed.matchSummary})` : ""}`,
+        });
+        return;
+      }
       if (context && context.movieId) {
         enqueuePushJob({
           code: targetCode,
@@ -9839,29 +10100,6 @@
           initialNote: shouldAutoPlay
             ? `多线程并发：自动选种推送 115（落地即用 ${playerName} 起播）+ Emby 预刮削同步启动…`
             : "多线程并发：自动选种推送 115 + Emby 预刮削与预告片同步启动…",
-        });
-        return;
-      }
-      // Detail page: use prewarmed optimal magnet immediately (0ms)!
-      let prewarmed = getPrewarmedBestMagnet(targetCode);
-      if ((!prewarmed || !prewarmed.url) && aggPanelState && codesEquivalent(aggPanelState.code, targetCode) && aggPanelState.loading && aggPanelState.searchPromise) {
-        try {
-          await Promise.race([aggPanelState.searchPromise, sleep(4000)]);
-        } catch (_) {}
-        prewarmed = getPrewarmedBestMagnet(targetCode);
-      }
-      if (prewarmed && prewarmed.url) {
-        enqueuePushJob({
-          code: targetCode,
-          magnet: prewarmed.url,
-          autoPlay: shouldAutoPlay,
-          embySync: true,
-          hints,
-          forceRescrape,
-          context: { code: targetCode },
-          initialNote: shouldAutoPlay
-            ? `预热最优直推 Emby 并自动起播：${prewarmed.name}${prewarmed.matchSummary ? ` (${prewarmed.matchSummary})` : ""}`
-            : `预热最优直推 Emby：${prewarmed.name}${prewarmed.matchSummary ? ` (${prewarmed.matchSummary})` : ""}`,
         });
         return;
       }
@@ -9900,19 +10138,25 @@
     let fetchError = "";
     try {
       if (context && context.movieId) {
-        let entry = null;
-        if (speculativeMagnetPromise) {
-          const spec = await speculativeMagnetPromise;
-          if (!spec || !spec.ok) {
-            throw (spec && spec.error) || new Error("读取磁力链接失败");
-          }
-          entry = spec.entry;
+        const preEntry = getPrewarmedWorkEntry(targetCode);
+        if (preEntry && Array.isArray(preEntry.magnets) && preEntry.magnets.length) {
+          magnets = preEntry.magnets;
+          if (preEntry.hints) hints = { ...preEntry.hints, ...(hints || {}) };
         } else {
-          entry = await loadMagnetsForCard(context.movieId);
-        }
-        magnets = (entry && entry.magnets) || [];
-        if (entry && entry.hints) {
-          hints = { ...entry.hints, ...(hints || {}) };
+          let entry = null;
+          if (speculativeMagnetPromise) {
+            const spec = await speculativeMagnetPromise;
+            if (!spec || !spec.ok) {
+              throw (spec && spec.error) || new Error("读取磁力链接失败");
+            }
+            entry = spec.entry;
+          } else {
+            entry = await loadMagnetsForCard(context.movieId);
+          }
+          magnets = (entry && entry.magnets) || [];
+          if (entry && entry.hints) {
+            hints = { ...entry.hints, ...(hints || {}) };
+          }
         }
       } else {
         magnets = getDetailModalMagnets(targetCode);
@@ -10086,6 +10330,18 @@
       const cfg = getConfig();
       const forceManual = Boolean(event && event.shiftKey);
       if (cfg.playMissingBehavior === "auto" && !forceManual) {
+        const prewarmed = getPrewarmedBestForCode(info.code);
+        if (prewarmed && prewarmed.url) {
+          enqueuePushJob({
+            code: info.code,
+            magnet: prewarmed.url,
+            autoPlay: false,
+            hints: prewarmed.hints || null,
+            context: info,
+            initialNote: `预热最优直推：${prewarmed.name}${prewarmed.matchSummary ? ` (${prewarmed.matchSummary})` : ""}`,
+          });
+          return;
+        }
         enqueuePushJob({
           code: info.code,
           movieId: info.movieId,
@@ -10093,6 +10349,11 @@
           context: info,
           initialNote: "自动按优先级选种并推送 115…",
         });
+        return;
+      }
+      const preEntry = getPrewarmedWorkEntry(info.code);
+      if (preEntry && Array.isArray(preEntry.magnets) && preEntry.magnets.length) {
+        open115Modal({ context: info, magnets: preEntry.magnets, hints: preEntry.hints || null });
         return;
       }
       const originalTitle = button ? button.title : "";
@@ -11521,7 +11782,9 @@
 
   function onServerMetaRefreshed() {
     syncTitleTranslations(false);
+    reRankPrewarmedWorks();
     refreshDetailPrewarmBestMagnet();
+    refreshTrackedEmbyButtonTitles();
     if (aggPanelState && aggPanelState.panel && aggPanelState.panel.isConnected) {
       if (typeof aggPanelState.renderAggList === "function") {
         aggPanelState.renderAggList();
