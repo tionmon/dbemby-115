@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JavDB 助手（预告 / VR / 短评 / 115 / Emby）
 // @namespace    https://github.com/tionmon/dbemby
-// @version      1.9.1
+// @version      1.9.2
 // @description  JavDB 作品页与列表页增强：Emby 一键并发预刮削与 STRM 极速入库、详情页自动预热、全屏沉浸海报墙、自定义列表卡片与过滤、外挂字幕 115 直传、演员百科与跨设备收藏屏蔽、4 站稳定磁力聚合、预告片/VR、标题翻译与 302 极速起播。
 // @author       tionmon
 // @match        https://javdb.com/*
@@ -2572,6 +2572,8 @@
     }
     .dbemby-select {
       width: 100% !important;
+      min-width: 0 !important;
+      box-sizing: border-box !important;
       height: 34px !important;
       padding: 0 10px !important;
       border-radius: 8px !important;
@@ -2894,8 +2896,8 @@
       flex: none !important;
     }
     .dbemby-prio-row .dbemby-select {
-      flex: 0 1 175px !important;
-      min-width: 145px !important;
+      flex: 0 1 208px !important;
+      min-width: 192px !important;
       height: 30px !important;
       padding: 0 24px 0 8px !important;
       font-size: 12px !important;
@@ -3043,8 +3045,13 @@
     }
     .dbemby-form-grid {
       display: grid !important;
-      grid-template-columns: 1fr 160px !important;
+      grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
       gap: 12px !important;
+      margin: 0 0 14px !important;
+    }
+    .dbemby-form-grid .dbemby-field {
+      min-width: 0 !important;
+      margin: 0 !important;
     }
     .dbemby-input,
     .dbemby-textarea {
