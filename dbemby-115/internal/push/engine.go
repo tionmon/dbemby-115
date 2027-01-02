@@ -202,9 +202,10 @@ func RunPush(ctx context.Context, client drive.DriveClient, req PushRequest) (*P
 		if len(pollDelays) == 0 {
 			pollDelays = []time.Duration{
 				650 * time.Millisecond,
-				1500 * time.Millisecond,
-				3000 * time.Millisecond,
-				6500 * time.Millisecond,
+				900 * time.Millisecond,
+				1800 * time.Millisecond,
+				3500 * time.Millisecond,
+				7000 * time.Millisecond,
 				15000 * time.Millisecond,
 			}
 		}

@@ -246,6 +246,38 @@ func (r *Resolver) InvalidatePickCode(pickCode string) {
 	}
 }
 
+// InvalidatePickCodeUA clears only the cached redirect for a specific (pickCode, ua) pair.
+func (r *Resolver) InvalidatePickCodeUA(pickCode, ua string) {
+	key := cacheKey(strings.TrimSpace(pickCode), strings.TrimSpace(ua))
+	r.mu.Lock()
+	delete(r.cache, key)
+	r.mu.Unlock()
+}
+
+// InvalidatePickCodeEmby clears only Emby/ffprobe ("Lavf/..." and observed EmbyProbeUA) cached
+// redirects for pickCode, strictly leaving desktop player (libmpv/PotPlayer) caches untouched.
+func (r *Resolver) InvalidatePickCodeEmby(pickCode string) {
+	cleanPC := strings.TrimSpace(pickCode)
+	if cleanPC == "" {
+		return
+	}
+	prefix := cleanPC + "\x00"
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.embyProbeUA != "" {
+		delete(r.cache, cacheKey(cleanPC, r.embyProbeUA))
+	}
+	for k := range r.cache {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		ua := strings.ToLower(k[len(prefix):])
+		if strings.HasPrefix(ua, "lavf/") {
+			delete(r.cache, k)
+		}
+	}
+}
+
 // ClearCache wipes all cached 302 CDN links (e.g. on 115 logout or account switch).
 func (r *Resolver) ClearCache() {
 	r.mu.Lock()

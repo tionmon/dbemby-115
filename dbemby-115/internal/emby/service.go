@@ -229,6 +229,27 @@ func (s *Service) prewarmEmby302(items []media.Item) {
 	}
 }
 
+func (s *Service) prewarmEmby302After(items []media.Item, delay time.Duration) {
+	if s.resolver == nil || len(items) == 0 {
+		return
+	}
+	if delay <= 0 {
+		s.resolver.PrewarmForEmbyAsync(items)
+		return
+	}
+	cloned := append([]media.Item(nil), items...)
+	s.startBG(func() {
+		timer := time.NewTimer(delay)
+		select {
+		case <-s.stopCtx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		s.resolver.PrewarmForEmbyAsync(cloned)
+	})
+}
+
 func (s *Service) effectivePlayBaseURL() string {
 	if cfg := s.cfgMgr.Get(); cfg.PlayBaseURL != "" {
 		return cfg.PlayBaseURL
@@ -618,8 +639,6 @@ func (s *Service) FinalizeAfterPush(ctx context.Context, jobID, rawCode string, 
 		return
 	}
 	s.ensureBucketDirsOnce(cfg.StrmLocalDir)
-	// Warm 115 302 link for Emby ffprobe UA ("Lavf/...") right away so ProbeMediaInfo hits 0ms cache!
-	s.prewarmEmby302(items)
 
 	// Wait for concurrent PreStage goroutine (usually already finished while 115 was running!)
 	s.waitPreStage(ctx, code)
@@ -654,6 +673,9 @@ func (s *Service) FinalizeAfterPush(ctx context.Context, jobID, rawCode string, 
 		}
 		return
 	}
+	// Warm Emby ffprobe ("Lavf/...") 302 link after a short settle delay, running concurrently with
+	// Emby's ~1.15s scan so 115 move/rename + libmpv prewarm finish first and ffprobe still hits 0ms cache!
+	s.prewarmEmby302After(items, 350*time.Millisecond)
 
 	embyDir := EmbyWorkDir(cfg.StrmEmbyPath, code)
 	embyPaths := make([]string, 0, len(writtenFiles)+1)
@@ -891,7 +913,7 @@ func (s *Service) invalidateCode302Cache(code string) {
 	}
 	for _, it := range s.mediaStore.LookupByCode(code) {
 		if pc := strings.TrimSpace(it.PickCode); pc != "" {
-			s.resolver.InvalidatePickCode(pc)
+			s.resolver.InvalidatePickCodeEmby(pc)
 		}
 	}
 }
@@ -899,7 +921,8 @@ func (s *Service) invalidateCode302Cache(code string) {
 // probeMediaInfoAsync triggers Emby native PlaybackInfo in the background so video/audio codecs,
 // resolution, bitrate, and duration are persisted in Emby's DB before the user ever clicks Play!
 // On transient 115 CDN 403/timeout failures (e.g., right after file move/rename or concurrent MPV start),
-// it invalidates the cached 302 link and retries with short backoff (2s, 5s) so MediaInfo self-heals.
+// it waits briefly, invalidates ONLY the Emby/ffprobe ("Lavf/...") 302 link right before retry
+// (leaving libmpv/PotPlayer caches intact), and retries with short backoff (1.2s, 3s) so MediaInfo self-heals.
 func (s *Service) probeMediaInfoAsync(jobID, code, itemID, serverID, embyURL string, cfg Config, initialDelay time.Duration, updateFn JobStatusUpdater) {
 	s.startBG(func() {
 		if initialDelay > 0 {
@@ -917,14 +940,13 @@ func (s *Service) probeMediaInfoAsync(jobID, code, itemID, serverID, embyURL str
 		case <-s.stopCtx.Done():
 			return
 		}
-		retryDelays := []time.Duration{0, 2 * time.Second, 5 * time.Second}
+		retryDelays := []time.Duration{0, 1200 * time.Millisecond, 3000 * time.Millisecond}
 		var (
 			sum *MediaInfoSummary
 			err error
 		)
 		for attempt, wait := range retryDelays {
 			if wait > 0 {
-				s.invalidateCode302Cache(code)
 				timer := time.NewTimer(wait)
 				select {
 				case <-s.stopCtx.Done():
@@ -932,7 +954,8 @@ func (s *Service) probeMediaInfoAsync(jobID, code, itemID, serverID, embyURL str
 					return
 				case <-timer.C:
 				}
-				log.Printf("EMBY MEDIAINFO %s (item=%s) | 已清 302 缓存，执行第 %d 次重试提取…", code, itemID, attempt)
+				s.invalidateCode302Cache(code)
+				log.Printf("EMBY MEDIAINFO %s (item=%s) | 已清 Emby 302 缓存，执行第 %d 次重试提取…", code, itemID, attempt)
 			}
 			ctx, cancel := context.WithTimeout(s.stopCtx, 25*time.Second)
 			sum, err = s.client.ProbeMediaInfo(ctx, cfg.ServerURL, cfg.APIKey, itemID)
@@ -1034,15 +1057,15 @@ func (s *Service) ExtractMissingMediaInfo(ctx context.Context, limit int) (probe
 				sum, pErr := s.client.ProbeMediaInfo(pCtx, cfg.ServerURL, cfg.APIKey, m.ID)
 				pCancel()
 				if (pErr != nil || sum == nil) && ctx.Err() == nil {
-					if code := extractMovieCode(&m); code != "" {
-						s.invalidateCode302Cache(code)
-					}
 					timer := time.NewTimer(1500 * time.Millisecond)
 					select {
 					case <-ctx.Done():
 						timer.Stop()
 						return
 					case <-timer.C:
+					}
+					if code := extractMovieCode(&m); code != "" {
+						s.invalidateCode302Cache(code)
 					}
 					pCtx2, pCancel2 := context.WithTimeout(ctx, 25*time.Second)
 					sum, pErr = s.client.ProbeMediaInfo(pCtx2, cfg.ServerURL, cfg.APIKey, m.ID)

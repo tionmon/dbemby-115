@@ -63,6 +63,8 @@ type cachedFolder struct {
 type offlineTrack struct {
 	InfoHash        string
 	SaveDirID       string
+	KnownSize       int64
+	KnownName       string
 	WasEmpty        bool
 	SubmittedAt     time.Time
 	LastProbeAt     time.Time
@@ -1941,6 +1943,14 @@ func (c *CookieClient) ListOfflineTasks(ctx context.Context, page int) (*Offline
 				lastProbeAt = tr.LastProbeAt
 				prevSig = tr.LastSig
 				prevStable = tr.StableSince
+				if t.Size > tr.KnownSize {
+					tr.KnownSize = t.Size
+				} else if t.Size <= 0 && tr.KnownSize > 0 {
+					t.Size = tr.KnownSize
+				}
+				if t.Name != "" && tr.KnownName == "" {
+					tr.KnownName = t.Name
+				}
 				if rawFinished {
 					tr.RawFinished = true
 				}
@@ -2002,6 +2012,8 @@ func (c *CookieClient) ListOfflineTasks(ctx context.Context, page int) (*Offline
 		type missingCandidate struct {
 			hash        string
 			saveDirID   string
+			knownSize   int64
+			knownName   string
 			submittedAt time.Time
 			verified    bool
 			lastProbeAt time.Time
@@ -2023,6 +2035,8 @@ func (c *CookieClient) ListOfflineTasks(ctx context.Context, page int) (*Offline
 			missing = append(missing, missingCandidate{
 				hash:        h,
 				saveDirID:   tr.SaveDirID,
+				knownSize:   tr.KnownSize,
+				knownName:   tr.KnownName,
 				submittedAt: tr.SubmittedAt,
 				verified:    tr.VerifiedDone,
 				lastProbeAt: tr.LastProbeAt,
@@ -2036,6 +2050,8 @@ func (c *CookieClient) ListOfflineTasks(ctx context.Context, page int) (*Offline
 			if mc.verified {
 				tasks = append([]OfflineTask{{
 					InfoHash:      mc.hash,
+					Name:          mc.knownName,
+					Size:          mc.knownSize,
 					Status:        2,
 					DisplayStatus: "finished",
 					StatusText:    "下载成功（文件已直落）",
@@ -2052,7 +2068,12 @@ func (c *CookieClient) ListOfflineTasks(ctx context.Context, page int) (*Offline
 			if probeErr != nil {
 				continue
 			}
-			synthetic := OfflineTask{InfoHash: mc.hash, WPPathID: mc.saveDirID}
+			synthetic := OfflineTask{
+				InfoHash: mc.hash,
+				Name:     mc.knownName,
+				Size:     mc.knownSize,
+				WPPathID: mc.saveDirID,
+			}
 			done, sig, nextStable, totalBytes, _ := EvaluateDirectLanding(synthetic, files, mc.prevSig, mc.prevStable, probeNow)
 			c.trackMu.Lock()
 			if tr2 := c.recentOffline[mc.hash]; tr2 != nil {
@@ -2065,10 +2086,17 @@ func (c *CookieClient) ListOfflineTasks(ctx context.Context, page int) (*Offline
 			}
 			c.trackMu.Unlock()
 			if done {
-				log.Printf("OFFLINE FAST-DONE (unlisted) %s | files=%d bytes=%d | elapsed=%.1fs",
-					shortHash(mc.hash), len(files), totalBytes, probeNow.Sub(mc.submittedAt).Seconds())
+				if mc.knownSize > 0 {
+					log.Printf("OFFLINE FAST-DONE (unlisted) %s | files=%d bytes=%d/%d | elapsed=%.1fs",
+						shortHash(mc.hash), len(files), totalBytes, mc.knownSize, probeNow.Sub(mc.submittedAt).Seconds())
+				} else {
+					log.Printf("OFFLINE FAST-DONE (unlisted) %s | files=%d bytes=%d | elapsed=%.1fs",
+						shortHash(mc.hash), len(files), totalBytes, probeNow.Sub(mc.submittedAt).Seconds())
+				}
 				tasks = append([]OfflineTask{{
 					InfoHash:      mc.hash,
+					Name:          mc.knownName,
+					Size:          mc.knownSize,
 					Status:        2,
 					DisplayStatus: "finished",
 					StatusText:    "下载成功（文件已直落）",

@@ -139,4 +139,17 @@ func TestEvaluateDirectLanding(t *testing.T) {
 			t.Fatalf("small junk files must never satisfy Case B")
 		}
 	})
+
+	t.Run("Unlisted synthetic task carrying KnownSize from poll 1 completes immediately without stability wait", func(t *testing.T) {
+		// Reproduces SNOS-465/458/529 where poll 1 saw size=7GB (0 files yet),
+		// then poll 2 task temporarily disappeared from task_lists while full 7GB landed.
+		synthetic := drive.OfflineTask{InfoHash: "fff", Name: "SNOS-465", Size: 7 * gb, WPPathID: "cid-465"}
+		files := []drive.FileItem{
+			{ID: "1", Name: "SNOS-465.mp4", Size: 7 * gb},
+		}
+		done, _, _, total, maxV := drive.EvaluateDirectLanding(synthetic, files, "", time.Time{}, t0)
+		if !done || total != 7*gb || maxV != 7*gb {
+			t.Fatalf("unlisted task with KnownSize should trigger Case A immediately: done=%v total=%d maxV=%d", done, total, maxV)
+		}
+	})
 }
